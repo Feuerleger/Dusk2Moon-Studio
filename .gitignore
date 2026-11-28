@@ -1,0 +1,16 @@
+# Spieldateien & Archive ausschließen
+*.arc
+*.iso
+*.wbfs
+*.gcm
+*.szs
+*.bmd
+*.kcl
+*.dzr
+*.dzs
+*.dusk
+
+# Temporäre Blender- & Python-Dateien
+*.blend1
+__pycache__/
+_temp_*/
