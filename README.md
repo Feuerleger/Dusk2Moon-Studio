@@ -1,5 +1,21 @@
 # 🌙 Dusk2Moon Studio & Blender RoomSuite
 
+![Status](https://shields.io)
+![Development](https://shields.io)
+
+> [!WARNING]
+> **🇩🇪 Hinweis zum Entwicklungsstand (Work in Progress):**
+> Dieses Projekt befindet sich noch aktiv in der Entwicklung und ist unvollständig. Einzelne Funktionen, Pfade oder Datenformate können sich noch ändern oder Fehler enthalten. Bitte erstelle vor dem Bearbeiten immer Backups deiner Mod- und Spieldateien.
+>
+> **🇬🇧 Work in Progress Notice:**
+> This project is still under active development and is incomplete. Features, workflows, or file formats may change or contain bugs. Always back up your mod and game files before editing.
+
+> [!NOTE]
+> **🇩🇪 Transparenz-Hinweis (KI-Unterstützung):**
+> Teile des Codes, der Architektur und der Dokumentation dieses Projekts wurden mit Unterstützung von Künstlicher Intelligenz (KI) entwickelt und anschließend manuell getestet und angepasst.
+>
+> **🇬🇧 AI Assistance Disclosure:**
+> Parts of the code, architecture, and documentation in this repository were developed with the assistance of Artificial Intelligence (AI) and subsequently tested and refined manually.
 [🇩🇪 Deutsch](#-deutsch) | [🇬🇧 English](#-english)
 
 ---
