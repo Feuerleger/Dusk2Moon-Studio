@@ -6,7 +6,7 @@
 
 ## 🇩🇪 Deutsch
 
-**Dusk2Moon Studio** ist eine komplette Modding-Suite für **Dusklight** (*The Legend of Zelda: Twilight Princess* PC-Port), bestehend aus einer Python-Desktop-App und einem **Blender-Addon (`Dusk2Moon_RoomSuite.py`)** für den direkten Raum-, Kollisions- und Actor-Workflow.
+**Dusk2Moon Studio** ist eine komplette Modding Umgebung für **Dusklight** , bestehend aus einer Python-Desktop-App und einem **Blender-Addon (`Dusk2Moon_RoomSuite.py`)** für den direkten Raum-, Kollisions- und Actor-Workflow.
 
 ### ✨ Funktionen
 
