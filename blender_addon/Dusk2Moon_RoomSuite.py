@@ -1,0 +1,1400 @@
+bl_info = {
+    "name": "Dusk2Moon Room Suite (TP GC/Wii)",
+    "author": "Feuerleger",
+    "version": (1, 1, 0),
+    "blender": (5, 3, 0),
+    "location": "View3D > Sidebar (N) > Dusk2Moon",
+    "description": "Importiert direkt .arc-Archive (inkl. Yaz0) und exportiert model.bmd, room.kcl, room.dzr und room.plc",
+    "category": "Import-Export",
+}
+
+import bpy
+import os
+import struct
+import shutil
+import subprocess
+import math
+import re
+from mathutils import Euler
+
+SUPERBMD_PATH = r"G:\GCTools\Superbmd\Superbmd.exe"
+WKCLT_PATH = r"C:\Program Files\Wiimm\SZS\wkclt.exe"
+WSZST_PATH = r"C:\Program Files\Wiimm\SZS\wszst.exe"
+
+
+def get_or_create_collection(name):
+    if name in bpy.data.collections:
+        return bpy.data.collections[name]
+    col = bpy.data.collections.new(name)
+    bpy.context.scene.collection.children.link(col)
+    return col
+
+
+def nintendo_to_blender_pos(nx, ny, nz):
+    # 1:1 Maßstab passend zum importierten model.dae (nur Y und Z getauscht)
+    return (nx, -nz, ny)
+
+
+def blender_to_nintendo_pos(bx, by, bz):
+    # 1:1 Maßstab zurück ins Nintendo-System
+    return (bx, bz, -by)
+
+
+def nintendo_to_blender_rot(rx, ry, rz):
+    rad_x = (rx / 32768.0) * math.pi
+    rad_y = (-rz / 32768.0) * math.pi
+    rad_z = (ry / 32768.0) * math.pi
+    return Euler((rad_x, rad_y, rad_z), 'XYZ')
+
+
+def blender_to_nintendo_rot(euler):
+    rx = int((euler.x / math.pi) * 32768.0)
+    ry = int((euler.z / math.pi) * 32768.0)
+    rz = int((-euler.y / math.pi) * 32768.0)
+    rx = max(-32768, min(32767, rx))
+    ry = max(-32768, min(32767, ry))
+    rz = max(-32768, min(32767, rz))
+    return (rx, ry, rz)
+
+
+def find_file_recursive(root_dir, target_filename):
+    for root, dirs, files in os.walk(root_dir):
+        for f in files:
+            if f.lower() == target_filename.lower():
+                return os.path.join(root, f)
+    return None
+
+def _mark_scls_modified(self, context):
+    self["modified"] = True
+
+
+class D2M_SCLS_Item(bpy.types.PropertyGroup):
+    stage_name: bpy.props.StringProperty(
+        name="Ziel-Stage",
+        description="8-stelliger Stage-Code (z. B. R_SP01, F_SP103, F_SP108)",
+        maxlen=8,
+        default="F_SP103",
+        update=_mark_scls_modified
+    )
+    spawn_id: bpy.props.IntProperty(
+        name="Spawn-ID",
+        description="PLYR-Spawnpunkt im Zielraum (0..255)",
+        min=0, max=255,
+        default=0,
+        update=_mark_scls_modified
+    )
+    room_no: bpy.props.IntProperty(
+        name="Ziel-Raum",
+        description="Raumnummer in der Ziel-Stage (z. B. 0 für R00_00, 1 für R01_00)",
+        min=0, max=255,
+        default=0,
+        update=_mark_scls_modified
+    )
+    fade_type: bpy.props.IntProperty(
+        name="Fade-Typ",
+        description="Übergangs-Animation / Blende (0..255)",
+        min=0, max=255,
+        default=0,
+        update=_mark_scls_modified
+    )
+    pad_byte: bpy.props.IntProperty(
+        name="Pad/Flag",
+        min=0, max=255,
+        default=0,
+        update=_mark_scls_modified
+    )
+    byte_offset: bpy.props.IntProperty(default=-1)
+    modified: bpy.props.BoolProperty(default=False)
+
+
+
+
+class D2M_UL_SCLSList(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        split = layout.split(factor=0.45, align=True)
+        split.label(text=f"[{index:02d}] {item.stage_name}", icon='WORLD')
+        split.label(text=f"R{item.room_no:02d} | Sp:{item.spawn_id} | Fd:{item.fade_type}")
+
+class D2M_OT_AddSCLS(bpy.types.Operator):
+    bl_idname = "d2m.add_scls"
+    bl_label = "SCLS-Eintrag hinzufügen"
+    bl_description = "Fügt ein neues Szenenwechsel-Ziel am Ende der SCLS-Liste hinzu"
+
+    def execute(self, context):
+        item = context.scene.d2m_scls_items.add()
+        item.stage_name = "R_SP01"
+        item.room_no = 1
+        item.spawn_id = 0
+        item.fade_type = 0
+        context.scene.d2m_scls_index = len(context.scene.d2m_scls_items) - 1
+        return {'FINISHED'}
+
+
+class D2M_OT_RemoveSCLS(bpy.types.Operator):
+    bl_idname = "d2m.remove_scls"
+    bl_label = "SCLS-Eintrag entfernen"
+    bl_description = "Entfernt den ausgewählten SCLS-Eintrag"
+
+    def execute(self, context):
+        idx = context.scene.d2m_scls_index
+        items = context.scene.d2m_scls_items
+        if 0 <= idx < len(items):
+            items.remove(idx)
+            context.scene.d2m_scls_index = max(0, min(idx, len(items) - 1))
+        return {'FINISHED'}
+
+
+class D2M_OT_ApplySCLSToTrigger(bpy.types.Operator):
+    bl_idname = "d2m.apply_scls_to_trigger"
+    bl_label = "Index auf aktive Trigger-Box anwenden"
+    bl_description = "Setzt den gewählten SCLS-Index als Ziel in den Parametern der aktiven scnChg-/Door-Box"
+
+    def execute(self, context):
+        obj = context.active_object
+        idx = context.scene.d2m_scls_index
+        if not obj or "tp_params" not in obj:
+            self.report({'WARNING'}, "Bitte zuerst eine scnChg- oder Door-Box in DZR_Actors auswählen!")
+            return {'CANCELLED'}
+        try:
+            cur_params = int(str(obj["tp_params"]), 16)
+        except Exception:
+            cur_params = 0xFFFFFFFF
+        new_params = (cur_params & 0xFFFFFF00) | (idx & 0xFF)
+        obj["tp_params"] = f"0x{new_params:08X}"
+        self.report({'INFO'}, f"SCLS-Index [{idx:02d}] auf '{obj.name}' gesetzt (Params: {obj['tp_params']})")
+        return {'FINISHED'}
+
+def import_dzr(dzr_path):
+    if not dzr_path or not os.path.exists(dzr_path):
+        return
+    with open(dzr_path, "rb") as f:
+        data = f.read()
+
+    bpy.context.scene["d2m_raw_dzr"] = data.hex()
+
+    chunk_count = struct.unpack(">I", data[0:4])[0]
+    col_dzr = get_or_create_collection("DZR_Actors")
+    bpy.context.scene.d2m_scls_items.clear()
+    bpy.context.scene.d2m_scls_index = 0
+    if len(data) >= 4:
+        scls_chunk_cnt, = struct.unpack(">I", data[:4])
+        for ci in range(scls_chunk_cnt):
+            coff = 4 + ci * 12
+            if coff + 12 > len(data):
+                break
+            ctag = data[coff:coff + 4].decode("ascii", errors="replace")
+            ccnt, c_off = struct.unpack(">II", data[coff + 4:coff + 12])
+            if ctag == "SCLS":
+                scls_end = c_off + ccnt * 12
+                scls_slice = data[c_off:min(len(data), scls_end + 32)]
+                for m in re.finditer(rb"([A-Za-z0-9_]{4,8})\x00", scls_slice):
+                    if len(bpy.context.scene.d2m_scls_items) >= ccnt:
+                        break
+                    stg_str = m.group(1).decode("ascii", errors="ignore")
+                    abs_start = c_off + m.start()
+                    abs_nul = c_off + m.end() - 1
+                    if abs_nul + 5 <= len(data):
+                        # Nach \x00 folgt bei 6-stelligen Namen noch ein Füll-Nullbyte, dann Spawn, Room, Fade
+                        pad_skip = 2 if len(stg_str) <= 6 else 1
+                        sp_id = data[abs_nul + pad_skip]
+                        rm_no = data[abs_nul + pad_skip + 1]
+                        fd_tp = data[abs_nul + pad_skip + 2]
+                        it = bpy.context.scene.d2m_scls_items.add()
+                        it["stage_name"] = stg_str
+                        it["spawn_id"] = sp_id
+                        it["room_no"] = rm_no
+                        it["fade_type"] = fd_tp
+                        it["pad_byte"] = 0
+                        it["byte_offset"] = abs_start - c_off
+                        it["modified"] = False
+
+
+    col_meta = get_or_create_collection("DZR_Exits_Cams")
+
+    # Alle TOC-Einträge vorab lesen, um die exakte Chunk-Länge zu kennen
+    toc_entries = []
+    for i in range(chunk_count):
+        toc_off = 4 + i * 12
+        tag = data[toc_off:toc_off + 4].decode("ascii", errors="ignore")
+        count, offset = struct.unpack(">II", data[toc_off + 4:toc_off + 12])
+        toc_entries.append((tag, count, offset))
+
+    for i, (tag, count, offset) in enumerate(toc_entries):
+        if count == 0:
+            continue
+        next_offset = toc_entries[i + 1][2] if i + 1 < len(toc_entries) else len(data)
+        stride = (next_offset - offset) // count
+
+        # Nur echte Spawn-/Objekt-Chunks (32 oder 36 Bytes) als 3D-Objekte laden
+        if tag in ("ACTR", "PLYR", "TRES", "TGOB") or tag.startswith(("ACT", "TRE")):
+            for j in range(count):
+                entry_off = offset + j * 32
+                name_bytes, params, x, y, z, rx, ry, rz, enemy_id = struct.unpack(
+                    ">8sIfffhhhH", data[entry_off:entry_off + 32]
+                )
+                actor_name = name_bytes.split(b"\x00")[0].decode("ascii", errors="ignore")
+
+                empty = bpy.data.objects.new(f"[{tag}] {actor_name}", None)
+                empty.empty_display_type = 'SINGLE_ARROW'
+                empty.empty_display_size = 80.0
+                empty.location = nintendo_to_blender_pos(x, y, z)
+                empty.rotation_euler = nintendo_to_blender_rot(rx, ry, rz)
+
+                empty["tp_tag"] = tag
+                empty["tp_stride"] = 32
+                empty["tp_name"] = actor_name
+                empty["tp_params"] = f"0x{params:08X}"
+                empty["tp_enemy_id"] = enemy_id
+                col_dzr.objects.link(empty)
+
+        elif tag in ("SCOB", "TGSB", "AROB", "TGDR") or tag.startswith("SCO"):
+            for j in range(count):
+                entry_off = offset + j * 36
+                name_bytes, params, x, y, z, rx, ry, rz, enemy_id, sx, sy, sz, pad = struct.unpack(
+                    ">8sIfffhhhHBBBB", data[entry_off:entry_off + 36]
+                )
+                actor_name = name_bytes.split(b"\x00")[0].decode("ascii", errors="ignore")
+
+                empty = bpy.data.objects.new(f"[{tag}] {actor_name}", None)
+                empty.empty_display_type = 'CUBE'
+                empty.empty_display_size = 5.0
+                empty.location = nintendo_to_blender_pos(x, y, z)
+                empty.rotation_euler = nintendo_to_blender_rot(rx, ry, rz)
+                empty.scale = (max(0.1, float(sx)), max(0.1, float(sz)), max(0.1, float(sy)))
+
+                empty["tp_tag"] = tag
+                empty["tp_stride"] = 36
+                empty["tp_name"] = actor_name
+                empty["tp_params"] = f"0x{params:08X}"
+                empty["tp_enemy_id"] = enemy_id
+                empty["tp_pad"] = pad
+                col_dzr.objects.link(empty)
+
+
+def export_dzr(dzr_path):
+    raw_hex = bpy.context.scene.get("d2m_raw_dzr", "")
+    grouped = {}
+
+    col_dzr = bpy.data.collections.get("DZR_Actors")
+    if col_dzr:
+        for obj in col_dzr.objects:
+            tag = obj.get("tp_tag", "ACTR")
+            stride = int(obj.get("tp_stride", 36 if (tag in ("SCOB", "TGSB", "AROB", "TGDR") or tag.startswith("SCO")) else 32))
+            if tag not in grouped:
+                grouped[tag] = []
+
+            name_str = obj.get("tp_name", "E_oc")[:8]
+            name_bytes = name_str.encode("ascii", errors="ignore").ljust(8, b"\x00")
+
+            param_str = str(obj.get("tp_params", "0xFFFFFF00"))
+            params = int(param_str, 16) if param_str.startswith("0x") else int(param_str)
+
+            x, y, z = blender_to_nintendo_pos(*obj.location)
+            rx, ry, rz = blender_to_nintendo_rot(obj.rotation_euler)
+            enemy_id = int(obj.get("tp_enemy_id", 0xFFFF))
+
+            if stride == 36:
+                sx = max(0, min(255, int(round(obj.scale.x))))
+                sy = max(0, min(255, int(round(obj.scale.z))))
+                sz = max(0, min(255, int(round(obj.scale.y))))
+                pad = int(obj.get("tp_pad", 0xFF))
+                packed = struct.pack(">8sIfffhhhHBBBB", name_bytes, params, x, y, z, rx, ry, rz, enemy_id, sx, sy, sz, pad)
+                grouped[tag].append(packed)
+            else:
+                packed = struct.pack(">8sIfffhhhH", name_bytes, params, x, y, z, rx, ry, rz, enemy_id)
+                grouped[tag].append(packed)
+
+
+    chunks = []
+    if raw_hex:
+        orig_data = bytes.fromhex(raw_hex)
+        orig_count = struct.unpack(">I", orig_data[0:4])[0]
+
+        orig_toc = []
+        for i in range(orig_count):
+            toc_off = 4 + i * 12
+            tag = orig_data[toc_off:toc_off + 4].decode("ascii", errors="ignore")
+            c_num, c_off = struct.unpack(">II", orig_data[toc_off + 4:toc_off + 12])
+            orig_toc.append({"index": i, "tag": tag, "count": c_num, "offset": c_off})
+
+        all_offsets = sorted({x["offset"] for x in orig_toc if x["count"] > 0 and x["offset"] > 0})
+        raw_payloads = {}
+        for item in orig_toc:
+            if item["count"] == 0:
+                raw_payloads[item["tag"]] = b""
+            else:
+                bigger = [o for o in all_offsets if o > item["offset"]]
+                end_off = min(bigger) if bigger else len(orig_data)
+                raw_payloads[item["tag"]] = orig_data[item["offset"]:end_off]
+
+        for item in orig_toc:
+            tag = item["tag"]
+            if tag in grouped:
+                if len(grouped[tag]) > 0:
+                    chunks.append((tag, len(grouped[tag]), b"".join(grouped[tag])))
+                grouped[tag] = []
+            else:
+                chunks.append((tag, item["count"], raw_payloads[tag]))
+
+    for tag, entries in grouped.items():
+        if len(entries) > 0:
+            chunks.append((tag, len(entries), b"".join(entries)))
+
+    # Fehlende Objekt-Archive als OBJA-Chunk in room.dzr ergänzen
+    needed_archives = set()
+    if col_dzr:
+        for obj in col_dzr.objects:
+            aname = str(obj.get("tp_name", "")).strip()
+            if aname in ACTOR_TO_ARCHIVE:
+                needed_archives.add(ACTOR_TO_ARCHIVE[aname][:8])
+
+    if needed_archives:
+        obja_idx = next((idx for idx, c in enumerate(chunks) if c[0] in ("OBJA", "OBJG")), None)
+        if obja_idx is not None:
+            tag, cnt, pay = chunks[obja_idx]
+            pay_ba = bytearray(pay)
+            existing = {pay_ba[i * 8:(i + 1) * 8].split(b"\x00", 1)[0].decode("ascii", errors="ignore").lower() for i in range(cnt)}
+            for arch in sorted(needed_archives):
+                if arch.lower() not in existing:
+                    pay_ba += arch.encode("ascii")[:8].ljust(8, b"\x00")
+                    cnt += 1
+            chunks[obja_idx] = (tag, cnt, bytes(pay_ba))
+        else:
+            pay_ba = bytearray()
+            for arch in sorted(needed_archives):
+                pay_ba += arch.encode("ascii")[:8].ljust(8, b"\x00")
+            chunks.append(("OBJA", len(needed_archives), bytes(pay_ba)))
+
+    # SCLS-Chunk an seiner Original-Position in chunks aktualisieren (12 Bytes pro Eintrag!)
+    scls_items = bpy.context.scene.d2m_scls_items
+    scls_idx = next((idx for idx, (t, cnt, pay) in enumerate(chunks) if t == "SCLS"), None)
+    if scls_idx is not None and len(scls_items) > 0:
+        tag, cnt, pay = chunks[scls_idx]
+        scls_payload = bytearray(pay)
+        for it in scls_items:
+            if it.get("modified", False) and it.byte_offset >= 0:
+                nul_pos = scls_payload.find(b"\x00", it.byte_offset)
+                if nul_pos != -1:
+                    stg_len = nul_pos - it.byte_offset
+                    pad_skip = 2 if stg_len <= 6 else 1
+                    if nul_pos + pad_skip + 3 <= len(scls_payload):
+                        new_stg = it.stage_name.encode("ascii", errors="ignore")[:stg_len].ljust(stg_len, b"\x00")
+                        scls_payload[it.byte_offset:nul_pos] = new_stg
+                        scls_payload[nul_pos + pad_skip] = it.spawn_id & 0xFF
+                        scls_payload[nul_pos + pad_skip + 1] = it.room_no & 0xFF
+                        scls_payload[nul_pos + pad_skip + 2] = it.fade_type & 0xFF
+        chunks[scls_idx] = ("SCLS", cnt, bytes(scls_payload))
+
+    # Original-PLYR-Spawn-IDs exakt bewahren und nur Position + Y-Rotation aktualisieren
+    if raw_hex and "PLYR" in raw_payloads and len(raw_payloads["PLYR"]) > 0:
+        plyr_ba = bytearray(raw_payloads["PLYR"])
+        plyr_objs = [o for o in col_dzr.objects if o.get("tp_tag") == "PLYR"] if col_dzr else []
+        for idx_p, pobj in enumerate(plyr_objs):
+            off_p = idx_p * 32
+            if off_p + 32 <= len(plyr_ba):
+                tx, ty, tz = pobj.location.x, pobj.location.z, -pobj.location.y
+                ry = int((math.degrees(pobj.rotation_euler.z) % 360.0) / 360.0 * 65536.0) & 0xFFFF
+                struct.pack_into(">fff", plyr_ba, off_p + 12, tx, ty, tz)
+                struct.pack_into(">H", plyr_ba, off_p + 26, ry)
+        plyr_idx = next((idx for idx, (t, cnt, pay) in enumerate(chunks) if t == "PLYR"), None)
+
+        if plyr_idx is not None:
+            chunks[plyr_idx] = ("PLYR", len(plyr_ba) // 32, bytes(plyr_ba))
+
+    header = struct.pack(">I", len(chunks))
+    toc = bytearray()
+    body = bytearray()
+    toc_size = 4 + len(chunks) * 12
+
+    for tag, count, payload in chunks:
+        while len(body) % 4 != 0:
+            body.append(0xFF)
+        current_offset = toc_size + len(body)
+        toc.extend(struct.pack(">4sII", tag.encode("ascii"), count, current_offset))
+        body.extend(payload)
+
+    with open(dzr_path, "wb") as f:
+        f.write(header + toc + body)
+
+
+
+
+
+
+
+class D2M_OT_ImportRoom(bpy.types.Operator):
+    bl_idname = "d2m.import_room"
+    bl_label = "Raum / .ARC importieren"
+    bl_description = "Entpackt eine .arc-Datei (oder liest einen Ordner) und lädt alle Raumdaten"
+
+    def execute(self, context):
+        src_path = bpy.path.abspath(context.scene.d2m_import_path)
+        if not os.path.exists(src_path):
+            self.report({'ERROR'}, "Die ausgewählte Datei oder der Ordner existiert nicht!")
+            return {'CANCELLED'}
+
+        if os.path.isfile(src_path) and src_path.lower().endswith(".arc"):
+            extract_dir = os.path.splitext(src_path)[0] + "_extracted"
+            if os.path.exists(extract_dir):
+                shutil.rmtree(extract_dir)
+            subprocess.run([WSZST_PATH, "extract", src_path, "-d", extract_dir, "--overwrite"], check=True)
+            work_dir = extract_dir
+        elif os.path.isdir(src_path):
+            work_dir = src_path
+        else:
+            self.report({'ERROR'}, "Bitte eine gültige .arc-Datei oder einen entpackten Ordner wählen!")
+            return {'CANCELLED'}
+
+        for col_name in ("Visual_Mesh", "Collision_Mesh", "DZR_Actors"):
+            if col_name in bpy.data.collections:
+                col = bpy.data.collections[col_name]
+                for obj in list(col.objects):
+                    bpy.data.objects.remove(obj, do_unlink=True)
+
+            # 1. model.bmd suchen und über SuperBMD als .dae laden
+        bmd_path = find_file_recursive(work_dir, "model.bmd")
+        if bmd_path:
+            subprocess.run([SUPERBMD_PATH, bmd_path], cwd=os.path.dirname(bmd_path), check=True)
+            dae_path = os.path.splitext(bmd_path)[0] + ".dae"
+            
+            if os.path.exists(dae_path):
+                 # URL-kodierte Laufwerksbuchstaben (G%3a\...) in model.dae vor dem Import reparieren
+                import urllib.parse, re
+                with open(dae_path, "r", encoding="utf-8", errors="ignore") as df:
+                    dae_raw = df.read()
+
+                def fix_init_path(m):
+                    raw_path = urllib.parse.unquote(m.group(1)).replace("\\", "/")
+                    return f"<init_from>{raw_path}</init_from>"
+
+                dae_fixed = re.sub(r"<init_from>(.*?)</init_from>", fix_init_path, dae_raw, flags=re.IGNORECASE)
+                                # Ersetzt SuperBMDs Dummy-Symbol "theresonlyone" durch den echten Materialnamen aus target="#..."
+                def fix_theresonlyone(block_m):
+                    block = block_m.group(0)
+                    t_m = re.search(r'<instance_material\b[^>]*symbol="([^"]+)"[^>]*target="#([^"]+)"', block)
+                    if t_m:
+                        sym, tgt = t_m.group(1), t_m.group(2)
+                        real_name = tgt.replace("-material", "")
+                        block = block.replace(f'symbol="{sym}"', f'symbol="{real_name}"')
+                        # Auch im verknüpften <geometry> das material="theresonlyone" auf real_name setzen
+                        g_m = re.search(r'url="#(meshId\d+)(?:-skin)?"', block)
+                        if g_m:
+                            nonlocal dae_fixed
+                            g_id = g_m.group(1)
+                            dae_fixed = re.sub(
+                                rf'(<geometry\b[^>]*id="{g_id}"[^>]*>.*?)material="{re.escape(sym)}"',
+                                rf'\1material="{real_name}"',
+                                dae_fixed,
+                                count=1,
+                                flags=re.DOTALL
+                            )
+                    return block
+
+                dae_fixed = re.sub(
+                    r'<instance_(?:geometry|controller)\b.*?</instance_(?:geometry|controller)>',
+                    fix_theresonlyone,
+                    dae_fixed,
+                    flags=re.DOTALL
+                )
+
+                if dae_fixed != dae_raw:
+                    with open(dae_path, "w", encoding="utf-8") as df:
+                        df.write(dae_fixed)
+
+                before_objs = set(bpy.data.objects)
+                bpy.ops.import_scene.collada(filepath=dae_path)
+                new_objs = set(bpy.data.objects) - before_objs
+
+
+                col_vis = get_or_create_collection("Visual_Mesh")
+                for obj in new_objs:
+                    for c in list(obj.users_collection):
+                        c.objects.unlink(obj)
+                    col_vis.objects.link(obj)
+
+                # Leere Hilfs-Collection "model.dae" aufräumen
+                if "model.dae" in bpy.data.collections:
+                    bpy.data.collections.remove(bpy.data.collections["model.dae"])
+
+                # Exakte Zuordnung über die 23 <instance_material>-Tags (inkl. mXX-Präfix-Bereinigung)
+                import re, json
+                bmd_dir = os.path.dirname(dae_path)
+                mat_json_path = os.path.join(bmd_dir, "model_materials.json")
+
+                mats_list = []
+                if os.path.exists(mat_json_path):
+                    with open(mat_json_path, "r", encoding="utf-8-sig", errors="ignore") as jf:
+                        mats_list = json.load(jf)
+
+                ordered_mats = [
+                    re.sub(r'^m\d+', '', m.replace("-material", ""))
+                    for m in re.findall(r'<instance_material\b[^>]*target="#([^"]+)"', dae_fixed)
+                ]
+
+                for obj in new_objs:
+                    if obj.type == 'MESH':
+                        idx_m = re.search(r'meshId(\d+)', obj.name) or re.search(r'meshId(\d+)', obj.data.name)
+                        if idx_m:
+                            idx = int(idx_m.group(1))
+                            m_name = ordered_mats[idx] if idx < len(ordered_mats) else None
+                            if m_name:
+                                m_entry = next((m for m in mats_list if isinstance(m, dict) and m.get("Name") == m_name), None)
+                                b_mat = bpy.data.materials.get(m_name) or bpy.data.materials.new(name=m_name)
+                                b_mat.use_nodes = True
+
+                                bsdf = b_mat.node_tree.nodes.get("Principled BSDF")
+                                tex_names = m_entry.get("TextureNames", []) if m_entry else []
+                                first_tex = next((t for t in tex_names if t), None)
+                                if bsdf and first_tex:
+                                    png_full = os.path.join(bmd_dir, first_tex + ".png")
+                                    if os.path.exists(png_full) and not any(n.type == 'TEX_IMAGE' for n in b_mat.node_tree.nodes):
+                                        tex_node = b_mat.node_tree.nodes.new('ShaderNodeTexImage')
+                                        tex_node.image = bpy.data.images.load(png_full, check_existing=True)
+                                        b_mat.node_tree.links.new(tex_node.outputs['Color'], bsdf.inputs['Base Color'])
+
+                                obj.data.materials.clear()
+                                obj.data.materials.append(b_mat)
+
+
+
+                                
+
+               # 2. room.kcl exakt nach JSystem-Spezifikation parsen & als sauberes Mesh + Materialien laden
+        kcl_path = find_file_recursive(work_dir, "room.kcl")
+        if kcl_path and os.path.exists(kcl_path):
+            with open(kcl_path, "rb") as f:
+                kcl_data = f.read()
+
+            if len(kcl_data) >= 0x3C:
+                import bmesh
+                from mathutils import Vector
+
+                pos_off, nrm_off, prism_off, octree_off = struct.unpack(">IIII", kcl_data[0:16])
+                # In JSystem KCL ist der erste Eintrag (Index 0) ein 0x10-Byte-Dummy, daher +0x10
+                real_prism_start = prism_off + 0x10
+
+                # Ende der Prism-Sektion = nächstgrößerer Offset im Header nach real_prism_start
+                candidates = [o for o in (pos_off, nrm_off, octree_off, len(kcl_data)) if o > real_prism_start]
+                prism_end = min(candidates) if candidates else len(kcl_data)
+
+                mesh = bpy.data.meshes.new("Room_Collision_Mesh")
+                bm = bmesh.new()
+
+                def read_vec(base_off, idx):
+                    off = base_off + idx * 12
+                    if off + 12 <= len(kcl_data):
+                        return Vector(struct.unpack(">fff", kcl_data[off:off+12]))
+                    return None
+
+                tri_count = 0
+                for p_off in range(real_prism_start, prism_end - 15, 16):
+                    length, p_idx, fn_idx, na_idx, nb_idx, nc_idx, flag = struct.unpack(">fHHHHHH", kcl_data[p_off:p_off+16])
+                    v0 = read_vec(pos_off, p_idx)
+                    fn = read_vec(nrm_off, fn_idx)
+                    na = read_vec(nrm_off, na_idx)
+                    nb = read_vec(nrm_off, nb_idx)
+                    nc = read_vec(nrm_off, nc_idx)
+
+                    if not all((v0, fn, na, nb, nc)):
+                        continue
+
+                    # Exakte Nintendo JSystem KCL Dreiecks-Rekonstruktion:
+                    # Kante A->B liegt in Ebene(fn) & Ebene(na) => Richtung = fn x na
+                    # Kante A->C liegt in Ebene(fn) & Ebene(nb) => Richtung = fn x nb
+                    # Länge `length` ist der Abstand von A entlang nc bis zur Gegenkante B-C
+                    d_ab = fn.cross(na)
+                    d_ac = fn.cross(nb)
+                    denom_b = d_ab.dot(nc)
+                    denom_c = d_ac.dot(nc)
+
+                    if abs(denom_b) < 1e-6 or abs(denom_c) < 1e-6:
+                        continue
+
+                    v1 = v0 + d_ab * (length / denom_b)
+                    v2 = v0 + d_ac * (length / denom_c)
+
+                    if (v1 - v0).length < 25000.0 and (v2 - v0).length < 25000.0:
+                        bv0 = bm.verts.new(nintendo_to_blender_pos(*v0))
+                        bv1 = bm.verts.new(nintendo_to_blender_pos(*v1))
+                        bv2 = bm.verts.new(nintendo_to_blender_pos(*v2))
+                        try:
+                            bm.faces.new((bv0, bv1, bv2))
+                            tri_count += 1
+                        except ValueError:
+                            pass
+
+                print(f"[D2M] KCL geladen: {tri_count} Dreiecke (Offsets: pos={hex(pos_off)}, nrm={hex(nrm_off)}, prism={hex(prism_off)}, oct={hex(octree_off)})")
+                bm.to_mesh(mesh)
+                bm.free()
+
+                kcl_obj = bpy.data.objects.new("Room_Collision", mesh)
+                kcl_obj.display_type = 'WIRE'
+                col_kcl = get_or_create_collection("Collision_Mesh")
+                col_kcl.objects.link(kcl_obj)
+
+
+
+
+
+        # 3. room.dzr suchen und laden
+        dzr_path = find_file_recursive(work_dir, "room.dzr")
+        import_dzr(dzr_path)
+
+        # 4. room.plc suchen und merken
+        plc_path = find_file_recursive(work_dir, "room.plc")
+        if plc_path and os.path.exists(plc_path):
+            with open(plc_path, "rb") as f:
+                context.scene["d2m_raw_plc"] = f.read().hex()
+        # Allen importierten Raum-Meshes direkt Apply All Transforms geben (gleiche Basis wie neue Objekte)
+        col_vis = bpy.data.collections.get("Visual_Mesh")
+        if col_vis:
+            for o in bpy.context.scene.objects:
+                o.select_set(False)
+
+            imported_meshes = [o for o in col_vis.objects if o.type == 'MESH']
+            for o in imported_meshes:
+                o.select_set(True)
+            if imported_meshes:
+                bpy.context.view_layer.objects.active = next(iter(imported_meshes))
+                bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+        self.report({'INFO'}, "Raum erfolgreich aus .ARC in Blender geladen!")
+        return {'FINISHED'}
+
+def export_kcl_from_collection(kcl_filepath, orig_kcl_path=None):
+    import struct, bmesh
+    from mathutils import Vector
+
+    col_kcl = bpy.data.collections.get("Collision_Mesh")
+    if not col_kcl:
+        return False
+
+    # Nur NEUE Kollisionsobjekte einsammeln (alles in Collision_Mesh außer dem importierten "Room_Collision")
+    new_kcl_objs = [o for o in col_kcl.objects if o.type == 'MESH' and o.name != "Room_Collision"]
+
+    # Wenn keine neuen Kollisionsobjekte da sind -> Original-KCL unverändert kopieren!
+    if not new_kcl_objs:
+        if orig_kcl_path and os.path.exists(orig_kcl_path):
+            shutil.copy2(orig_kcl_path, kcl_filepath)
+            return True
+        return False
+
+    if not orig_kcl_path or not os.path.exists(orig_kcl_path):
+        return False
+
+    with open(orig_kcl_path, "rb") as f:
+        orig_data = bytearray(f.read())
+
+    if len(orig_data) < 0x38:
+        return False
+
+    # Original-Header lesen (56 Bytes = 0x38)
+    pos_off, nrm_off, prism_off, octree_off = struct.unpack(">IIII", orig_data[0:16])
+    version_val, = struct.unpack(">I", orig_data[0x10:0x14])
+    min_x, min_y, min_z = struct.unpack(">fff", orig_data[0x14:0x20])
+    x_mask, y_mask, z_mask = struct.unpack(">III", orig_data[0x20:0x2C])
+    x_shift, y_shift, z_shift = struct.unpack(">III", orig_data[0x2C:0x38])
+
+    # Bestehende Positions-, Normalen- und Prisma-Sektionen extrahieren
+    real_prism_start = prism_off + 0x10
+    pos_bytes = bytearray(orig_data[pos_off:nrm_off])
+    nrm_bytes = bytearray(orig_data[nrm_off:real_prism_start])
+    prism_bytes = bytearray(orig_data[real_prism_start:octree_off])
+    octree_bytes = bytearray(orig_data[octree_off:])
+
+    orig_pos_count = len(pos_bytes) // 12
+    orig_nrm_count = len(nrm_bytes) // 12
+    orig_prism_count = len(prism_bytes) // 16
+    
+    default_flag = 0x0000
+    if len(prism_bytes) >= 32:
+        default_flag, = struct.unpack(">H", prism_bytes[30:32])
+
+    # Neue Dreiecke aus Blender (z. B. Cube.002) konvertieren & anhängen
+    new_prism_indices = []
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+
+    for obj in new_kcl_objs:
+        eval_obj = obj.evaluated_get(depsgraph)
+        mesh = eval_obj.to_mesh()
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        bm.transform(obj.matrix_world)
+        bmesh.ops.triangulate(bm, faces=bm.faces[:])
+
+        for face in bm.faces:
+            if len(face.verts) != 3:
+                continue
+            v0_b, v1_b, v2_b = [v.co for v in face.verts]
+            v0 = Vector((v0_b.x, v0_b.z, -v0_b.y))
+            v1 = Vector((v1_b.x, v1_b.z, -v1_b.y))
+            v2 = Vector((v2_b.x, v2_b.z, -v2_b.y))
+
+            # 1. Blenders face.normal (zeigt nach außen!) -> Nintendo (X, Z, -Y)
+            bfn = (obj.matrix_world.to_3x3() @ face.normal).normalized()
+            fn = Vector((bfn.x, bfn.z, -bfn.y))
+            if fn.length < 1e-6:
+                continue
+            fn.normalize()
+
+            # 2. Dreiecks-Wicklung an fn ausrichten (verhindert 100% aller gespiegelten Ausreißer-Flächen!)
+            #    Im Rechtssystem (X, Z, -Y) gilt: (v1 - v0) x (v2 - v0) zeigt in Richtung +fn
+            if (v1 - v0).cross(v2 - v0).dot(fn) < 0:
+                v1, v2 = v2, v1
+
+            # 3. Exakte Kanten-Normalen (fn x na = +(v1-v0), fn x nb = +(v2-v0))
+            na = (v1 - v0).cross(fn)
+            if na.length < 1e-6:
+                continue
+            na.normalize()
+            if fn.cross(na).dot(v1 - v0) < 0:
+                na = -na
+
+            nb = (v2 - v0).cross(fn)
+            if nb.length < 1e-6:
+                continue
+            nb.normalize()
+            if fn.cross(nb).dot(v2 - v0) < 0:
+                nb = -nb
+
+            nc = (v2 - v1).cross(fn)
+            if nc.length < 1e-6:
+                continue
+            nc.normalize()
+            if nc.dot(v1 - v0) < 0:
+                nc = -nc
+
+            length = (v1 - v0).dot(nc)
+            if length <= 1e-4:
+                continue
+
+
+            p_idx = len(pos_bytes) // 12
+            pos_bytes += struct.pack(">fff", v0.x, v0.y, v0.z)
+
+            base_n = len(nrm_bytes) // 12
+            nrm_bytes += struct.pack(">fff", fn.x, fn.y, fn.z)
+            nrm_bytes += struct.pack(">fff", na.x, na.y, na.z)
+            nrm_bytes += struct.pack(">fff", nb.x, nb.y, nb.z)
+            nrm_bytes += struct.pack(">fff", nc.x, nc.y, nc.z)
+
+            new_p_idx = (len(prism_bytes) // 16) + 1
+            prism_bytes += struct.pack(">fHHHHHH", length, p_idx, base_n, base_n + 1, base_n + 2, base_n + 3, default_flag)
+            new_prism_indices.append(new_p_idx)
+
+
+
+        bm.free()
+        eval_obj.to_mesh_clear()
+
+    if not new_prism_indices:
+        shutil.copy2(orig_kcl_path, kcl_filepath)
+        return True
+    # Alle Blatt-Ziel-Offsets in octree_bytes sammeln (ohne falsche Annahmen über blk_start)
+    # Octree rekursiv ab Wurzelblock (Offset 0) durchlaufen -> kennt jeden exakten block_start!
+    leaf_targets = set()
+    leaf_refs = []  # Liste von (node_off, block_start, target_off)
+    visited_blocks = set()
+
+    # Exakte Anzahl der Wurzel-Zellen aus dem Original-Header berechnen (bei Seras Laden: 4 * 1 * 4 = 16!)
+    nx_root = max(1, (((~x_mask) & 0xFFFFFFFF) + 1) >> x_shift)
+    ny_root = max(1, (((~y_mask) & 0xFFFFFFFF) + 1) >> x_shift)
+    nz_root = max(1, (((~z_mask) & 0xFFFFFFFF) + 1) >> x_shift)
+    root_node_count = nx_root * ny_root * nz_root
+
+    leaf_targets = set()
+    leaf_refs = []
+    visited_blocks = set()
+
+    def walk_octree(block_start, child_count=8):
+        if (block_start, child_count) in visited_blocks or block_start + (child_count * 4) > len(octree_bytes):
+            return
+        visited_blocks.add((block_start, child_count))
+        for i in range(child_count):
+            node_off = block_start + i * 4
+            val, = struct.unpack(">I", octree_bytes[node_off:node_off+4])
+            if val & 0x80000000:
+                target = block_start + (val & 0x7FFFFFFF) + 2
+                if 0 <= target < len(octree_bytes):
+                    leaf_targets.add(target)
+                    leaf_refs.append((node_off, block_start, target))
+            elif val != 0:
+                walk_octree(block_start + val, 8)
+
+    walk_octree(0, root_node_count)
+
+    if leaf_targets:
+        first_leaf = min(leaf_targets)
+        node_table = bytearray(octree_bytes[:first_leaf])
+        old_lists = octree_bytes[first_leaf:]
+        new_lists = bytearray()
+        new_extra_bytes = b"".join(struct.pack(">H", idx) for idx in new_prism_indices)
+        
+        old_to_new_off = {}
+        cursor = 0
+        while cursor + 1 < len(old_lists):
+            new_lists += new_extra_bytes
+            while cursor + 1 < len(old_lists):
+                old_abs = first_leaf + cursor
+                new_abs = first_leaf + len(new_lists)
+                old_to_new_off[old_abs] = new_abs
+
+                entry, = struct.unpack(">H", old_lists[cursor:cursor+2])
+                cursor += 2
+                if entry == 0xFFFF:
+                    new_lists += struct.pack(">H", 0xFFFF)
+                    break
+                else:
+                    new_lists += struct.pack(">H", entry)
+
+
+        updated_nodes = 0
+        for (node_off, block_start, old_target) in leaf_refs:
+            if old_target in old_to_new_off and node_off + 4 <= len(node_table):
+                new_rel = (old_to_new_off[old_target] - block_start) - 2
+                struct.pack_into(">I", node_table, node_off, 0x80000000 | new_rel)
+                updated_nodes += 1
+
+        print(f"[D2M] {len(new_prism_indices)} neue Kollisions-Dreiecke in {updated_nodes} Octree-Blätter eingehängt!")
+        octree_bytes = node_table + new_lists
+    else:
+        print("[D2M WARNUNG] Keine Octree-Blätter gefunden!")
+
+
+    # Neue Prisma-Indizes an alle bestehenden Blatt-Listen im Original-Octree anhängen
+    # (Jede Blatt-Liste endet mit 0xFFFF -> wir ersetzen 0xFFFF durch die neuen Indizes + 0xFFFF
+    # und aktualisieren alle Blatt-Offsets in den Octree-Knoten!)
+    # Einfacher & ohne Offset-Verschiebung: Am Ende von octree_bytes eine gemeinsame Zusatz-Liste anhängen
+    # oder die Blatt-Offsets sauber neu verketten:
+    new_pos_off = 0x38
+    new_nrm_off = new_pos_off + len(pos_bytes)
+    new_prism_off = (new_nrm_off + len(nrm_bytes)) - 0x10
+    new_octree_off = (new_prism_off + 0x10) + len(prism_bytes)
+
+    new_header = struct.pack(
+        ">IIIIIfffIIIIII",
+        new_pos_off, new_nrm_off, new_prism_off, new_octree_off,
+        version_val,
+        min_x, min_y, min_z,
+        x_mask, y_mask, z_mask,
+        x_shift, y_shift, z_shift
+    )
+
+    with open(kcl_filepath, "wb") as kf:
+        kf.write(new_header)
+        kf.write(pos_bytes)
+        kf.write(nrm_bytes)
+        kf.write(prism_bytes)
+        kf.write(octree_bytes)
+
+    return True
+
+
+# Zuordnung: echter TP-DZR-Actor-Name (tp_name) -> benötigtes Objekt-Archiv (max. 8 Zeichen, ohne .arc)
+ACTOR_TO_ARCHIVE = {
+    # Krüge, Kisten, Fässer & tragbare Objekte (carry00..carry13)
+    "carry00": "J_tubo_0",   # Standard-Krug (oder Obj_otubo / J_tubo_00)
+    "carry01": "O_tuboB",    # Großer Krug
+    "carry02": "Kkiba_00",   # Holzkiste
+    "carry04": "J_dokuro",   # Totenschädel
+    "carry05": "J_taru00",   # Holzfass
+    "carry06": "O_tuboS",    # Kleiner Krug
+    "carry07": "J_tubo_0",   # Spezial-Krug
+    "carry08": "K_tubo02",   # Verzierte Vase
+    "carry09": "D_aotubo",   # Dungeon-Krug
+    "Pumpkin": "pumpkin",    # Ordon-Kürbis
+    "BbKago": "BbKago",      # Korb
+    "OnKago": "OnKago",      # Korb 2
+    # Truhen & Fackeln
+    "tboxA0": "Dalways",     # Kleine Truhe
+    "tboxB0": "Dalways",     # Große Truhe
+    "tboxC0": "Dalways",     # Boss-Truhe
+    "candlL2": "L2candl",    # Fackel / Kerze
+    "candlL3": "L3candl",    # Wandfackel
+    # Standard-Gegner & Tiere
+    "E_oc": "E_oc",          # Bokoblin
+    "E_gb": "E_gb",          # Bulblin
+    "E_hb": "E_hb",          # Deku-Baba
+    "E_rd": "E_rd",          # ReDead
+    "E_sf": "E_sf",          # Stalfos
+    "E_tk": "E_tk",          # Tektite
+    "E_ba": "E_ba",          # Keese (Fledermaus)
+    "E_bu": "E_bu",          # Bubble
+    "Npc_ne": "npc_ne",      # Katze
+    "Npc_tkj": "npc_tk",     # Goldenes Huhn
+    "Ni": "ni",              # Normales Huhn
+}
+
+
+def update_stage_obja_if_needed(src_room_arc, export_dir):
+    col_dzr = bpy.data.collections.get("DZR_Actors")
+    if not col_dzr or not src_room_arc or not os.path.isfile(src_room_arc):
+        return None
+
+    # Benötigte Archive aus allen platzierten DZR-Actors (tp_name) ermitteln
+    needed_archives = set()
+    for obj in col_dzr.objects:
+        actor_name = str(obj.get("tp_name", "")).strip()
+        if actor_name in ACTOR_TO_ARCHIVE:
+            needed_archives.add(ACTOR_TO_ARCHIVE[actor_name][:8])
+
+    if not needed_archives:
+        return None
+
+    # Zugehörige STG_00.arc im selben Stage-Ordner wie R00_00.arc suchen
+    stage_dir = os.path.dirname(src_room_arc)
+    stg_arc_src = os.path.join(stage_dir, "STG_00.arc")
+    if not os.path.exists(stg_arc_src):
+        return None
+
+    temp_stg_dir = os.path.join(export_dir, "_temp_stg_extract")
+    if os.path.exists(temp_stg_dir):
+        shutil.rmtree(temp_stg_dir)
+
+    subprocess.run(
+        [WSZST_PATH, "extract", stg_arc_src, "-d", temp_stg_dir, "--overwrite"],
+        creationflags=0x08000000 if os.name == "nt" else 0,
+        capture_output=True
+    )
+
+    stage_dzs_path = find_file_recursive(temp_stg_dir, "stage.dzs")
+    if not stage_dzs_path:
+        shutil.rmtree(temp_stg_dir, ignore_errors=True)
+        return None
+
+    with open(stage_dzs_path, "rb") as f:
+        dzs = bytearray(f.read())
+
+    if len(dzs) < 4:
+        shutil.rmtree(temp_stg_dir, ignore_errors=True)
+        return None
+
+    chunk_count = struct.unpack(">I", dzs[0:4])[0]
+    chunks = []
+    for i in range(chunk_count):
+        off = 4 + i * 12
+        tag = dzs[off:off + 4].decode("ascii", errors="replace")
+        cnt, c_off = struct.unpack(">II", dzs[off + 4:off + 12])
+        chunks.append([tag, cnt, c_off])
+
+    # Chunk-Nutzdaten anhand der physischen Offset-Reihenfolge ausschneiden
+    sorted_by_off = sorted(range(len(chunks)), key=lambda idx: chunks[idx][2])
+    chunk_payloads = {}
+    for pos, idx in enumerate(sorted_by_off):
+        start = chunks[idx][2]
+        end = chunks[sorted_by_off[pos + 1]][2] if pos + 1 < len(sorted_by_off) else len(dzs)
+        chunk_payloads[idx] = bytearray(dzs[start:end])
+
+    # OBJG oder OBJA Chunk suchen
+    obja_idx = next((idx for idx, c in enumerate(chunks) if c[0] in ("OBJG", "OBJA")), None)
+    if obja_idx is None:
+        shutil.rmtree(temp_stg_dir, ignore_errors=True)
+        return None
+
+    obja_data = chunk_payloads[obja_idx]
+    existing_names = set()
+    for i in range(chunks[obja_idx][1]):
+        raw_name = obja_data[i * 8:(i + 1) * 8].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+        existing_names.add(raw_name.lower())
+
+    added = []
+    for arch in sorted(needed_archives):
+        if arch.lower() not in existing_names:
+            obja_data += arch.encode("ascii")[:8].ljust(8, b"\x00")
+            chunks[obja_idx][1] += 1
+            added.append(arch)
+
+    if not added:
+        shutil.rmtree(temp_stg_dir, ignore_errors=True)
+        return None
+
+    # stage.dzs mit 4-Byte-Padding neu zusammensetzen
+    header_len = 4 + len(chunks) * 12
+    new_dzs = bytearray(header_len)
+    struct.pack_into(">I", new_dzs, 0, len(chunks))
+
+    for idx in sorted_by_off:
+        while len(new_dzs) % 4 != 0:
+            new_dzs += b"\xFF"
+        chunks[idx][2] = len(new_dzs)
+        new_dzs += chunk_payloads[idx]
+
+    for i, (tag, cnt, c_off) in enumerate(chunks):
+        struct.pack_into(">4sII", new_dzs, 4 + i * 12, tag.encode("ascii"), cnt, c_off)
+
+    with open(stage_dzs_path, "wb") as f:
+        f.write(new_dzs)
+
+    # STG_00.arc neu packen & Yaz0-komprimieren
+    stg_arc_out = os.path.join(export_dir, "STG_00.arc")
+    if os.path.exists(stg_arc_out):
+        os.remove(stg_arc_out)
+
+    subprocess.run(
+        [WSZST_PATH, "create", temp_stg_dir, "-d", stg_arc_out, "--yaz0", "--overwrite"],
+        creationflags=0x08000000 if os.name == "nt" else 0,
+        capture_output=True
+    )
+    shutil.rmtree(temp_stg_dir, ignore_errors=True)
+
+    print(f"[D2M] STG_00.arc automatisch erweitert um Objekt-Archive: {', '.join(added)}")
+    return stg_arc_out if os.path.exists(stg_arc_out) else None
+
+
+
+    
+class D2M_OT_ExportRoom(bpy.types.Operator):
+    bl_idname = "d2m.export_room"
+    bl_label = "Kompletten Raum exportieren"
+    bl_description = "Generiert model.bmd, room.kcl, room.dzr, room.plc und evt im Export-Ordner"
+
+    def execute(self, context):
+        base_out_dir = bpy.path.abspath(context.scene.d2m_export_dir)
+        if not base_out_dir:
+            self.report({'ERROR'}, "Bitte zuerst einen Export-Ordner auswählen!")
+            return {'CANCELLED'}
+
+        src_path = bpy.path.abspath(context.scene.d2m_import_path)
+        if not context.scene.d2m_pack_arc:
+            if src_path and src_path.lower().endswith(".arc"):
+                archive_id, _ = os.path.splitext(os.path.basename(src_path))
+                archive_id = archive_id.lower()
+            elif src_path and os.path.isdir(src_path):
+                archive_id = os.path.basename(os.path.normpath(src_path)).lower()
+            else:
+                archive_id = "r00_00"
+            out_dir = os.path.join(base_out_dir, archive_id)
+        else:
+            out_dir = base_out_dir
+
+        for sub in ("bmdr", "dzr", "evt", "kcl", "plc"):
+            os.makedirs(os.path.join(out_dir, sub), exist_ok=True)
+
+        # Sicherstellen, dass kein Objekt im Edit-Mode steckt
+        for o in bpy.context.scene.objects:
+            if o.mode != 'OBJECT':
+                bpy.context.view_layer.objects.active = o
+                bpy.ops.object.mode_set(mode='OBJECT')
+
+        # 1. Texturen aus dem Import-Ordner mitkopieren & model.bmd bauen
+        src_base, _ = os.path.splitext(src_path)
+        extract_dir = src_base + "_extracted" if os.path.isfile(src_path) else src_path
+        orig_bmd = find_file_recursive(extract_dir, "model.bmd") or find_file_recursive(extract_dir, "model.bdl")
+        bmd_out = os.path.join(out_dir, "bmdr", "model.bmd")
+        col_vis = bpy.data.collections.get("Visual_Mesh")
+
+        if context.scene.d2m_rebuild_bmd and col_vis and len(col_vis.objects) > 0:
+
+            # Alle Visual_Mesh-Objekte sauber vorbereiten (Transforms anwenden, Material sicherstellen)
+            for o in bpy.context.scene.objects:
+                o.select_set(False)
+
+            vis_meshes = [o for o in col_vis.objects if o.type == 'MESH']
+            if vis_meshes:
+                for o in vis_meshes:
+                    o.select_set(True)
+                    if len(o.material_slots) == 0:
+                        mat = bpy.data.materials.get("D2M_Default_Mat") or bpy.data.materials.new("D2M_Default_Mat")
+                        mat.use_nodes = True
+                        o.data.materials.append(mat)
+                bpy.context.view_layer.objects.active = next(iter(vis_meshes))
+                bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+                fbx_temp = os.path.join(out_dir, "bmdr", "temp_room.fbx")
+                bpy.ops.export_scene.fbx(
+                    filepath=fbx_temp,
+                    use_selection=True,
+                    use_active_collection=False,
+                    global_scale=1.0,
+                    apply_unit_scale=True,
+                    axis_forward='-Z',
+                    axis_up='Y',
+                    mesh_smooth_type='FACE',
+                    use_mesh_modifiers=True,
+                    add_leaf_bones=False,
+                    bake_anim=False
+                )
+
+                for o in bpy.context.scene.objects:
+                    o.select_set(False)
+
+            # Nur echte Mesh-Objekte aus Visual_Mesh in temp_room.fbx exportieren
+            for o in bpy.context.scene.objects:
+                o.select_set(o in vis_meshes)
+
+            fbx_temp = os.path.join(out_dir, "bmdr", "temp_room.fbx")
+            bpy.ops.export_scene.fbx(
+                filepath=fbx_temp,
+                use_selection=True,
+                use_active_collection=False,
+                global_scale=1.0,
+                apply_unit_scale=True,
+                axis_forward='-Z',
+                axis_up='Y',
+                mesh_smooth_type='FACE',
+                use_mesh_modifiers=True,
+                add_leaf_bones=False,
+                bake_anim=False
+            )
+
+            for o in bpy.context.scene.objects:
+                o.select_set(False)
+
+            mat_json = find_file_recursive(extract_dir, "materials.json") or find_file_recursive(extract_dir, "model_materials.json")
+            tex_headers = find_file_recursive(extract_dir, "tex_headers.json") or find_file_recursive(extract_dir, "model_tex_headers.json")
+            cmd = [SUPERBMD_PATH, fbx_temp, bmd_out, "--rotate"]
+            if mat_json and os.path.exists(mat_json):
+                cmd += ["--mat", mat_json]
+            if tex_headers and os.path.exists(tex_headers):
+                cmd += ["--texheader", tex_headers]
+
+
+
+            subprocess.run(cmd, check=True)
+            if os.path.exists(fbx_temp):
+                os.remove(fbx_temp)
+
+        elif orig_bmd and os.path.exists(orig_bmd):
+            shutil.copy2(orig_bmd, bmd_out)
+
+        # 2. Kollisions-Mesh (room.kcl) bauen oder aus Original übernehmen
+        orig_kcl = find_file_recursive(extract_dir, "room.kcl")
+        kcl_out = os.path.join(out_dir, "kcl", "room.kcl")
+        if not export_kcl_from_collection(kcl_out, orig_kcl):
+            if orig_kcl and os.path.exists(orig_kcl):
+                shutil.copy2(orig_kcl, kcl_out)
+
+        # 3. Actors & Objekte (room.dzr) schreiben
+        dzr_out = os.path.join(out_dir, "dzr", "room.dzr")
+        export_dzr(dzr_out)
+
+        # 4. Polygon-Codes (room.plc) aus Original kopieren
+        plc_out = os.path.join(out_dir, "plc", "room.plc")
+        orig_plc = find_file_recursive(extract_dir, "room.plc")
+        if orig_plc and os.path.exists(orig_plc):
+            shutil.copy2(orig_plc, plc_out)
+        else:
+            with open(plc_out, "wb") as f:
+                f.write(b"\x00" * 32)
+
+
+        # 4b. Original-Event-Ordner (evt) beibehalten / kopieren
+        orig_evt_dir = os.path.join(os.path.dirname(orig_bmd), "..", "evt") if orig_bmd else os.path.join(extract_dir, "evt")
+        orig_evt_dir = os.path.normpath(orig_evt_dir)
+        dst_evt_dir = os.path.join(out_dir, "evt")
+        if os.path.exists(orig_evt_dir):
+            if os.path.exists(dst_evt_dir):
+                shutil.rmtree(dst_evt_dir)
+            shutil.copytree(orig_evt_dir, dst_evt_dir)
+
+        # 5. Optional: Wenn Kontrollhäkchen aktiv -> automatisch zu Yaz0-.ARC packen
+        if context.scene.d2m_pack_arc:
+            if os.path.isfile(src_path) and src_path.lower().endswith(".arc"):
+                from io import BytesIO
+                from gclib.rarc import RARC
+
+                tmp_rarc = os.path.join(out_dir, "_temp_uncomp.rarc")
+                subprocess.run([WSZST_PATH, "decompress", src_path, "-d", tmp_rarc, "--overwrite"], check=True)
+
+                with open(tmp_rarc, "rb") as af:
+                    rarc = RARC(BytesIO(af.read()))
+                rarc.read()
+
+                for sub in ("bmdr", "dzr", "kcl", "plc"):
+                    src_sub = os.path.join(out_dir, sub)
+                    if os.path.exists(src_sub):
+                        for fn in os.listdir(src_sub):
+                            if fn.lower().endswith((".bmd", ".kcl", ".dzr", ".plc")):
+                                with open(os.path.join(src_sub, fn), "rb") as rf:
+                                    new_bytes = rf.read()
+                                for entry in rarc.file_entries:
+                                    if not entry.is_dir and entry.name.lower() == fn.lower():
+                                        entry.data = BytesIO(new_bytes)
+
+                rarc.save_changes()
+                rarc.data.seek(0)
+                with open(tmp_rarc, "wb") as wf:
+                    wf.write(rarc.data.read())
+
+                arc_name = os.path.basename(src_path)
+                arc_out = os.path.join(out_dir, arc_name)
+                subprocess.run([WSZST_PATH, "compress", tmp_rarc, "-d", arc_out, "--yaz0", "--overwrite"], check=True)
+                if os.path.exists(tmp_rarc):
+                    os.remove(tmp_rarc)
+
+                self.report({'INFO'}, f"Raum-Dateien & GCFT-RARC {arc_name} erfolgreich nach {out_dir} exportiert!")
+                return {'FINISHED'}
+
+
+
+            else:
+                self.report({'WARNING'}, "Einzeldateien exportiert, aber für .ARC-Packen muss oben eine .arc-Quelle gewählt sein.")
+                return {'FINISHED'}
+
+        self.report({'INFO'}, f"Ungepackter Raumordner '{os.path.basename(out_dir)}' erfolgreich nach {out_dir} exportiert!")
+        return {'FINISHED'}
+
+
+
+class D2M_OT_AddActor(bpy.types.Operator):
+    bl_idname = "d2m.add_actor"
+    bl_label = "Neuen Gegner/Actor platzieren"
+    bl_description = "Erstellt einen neuen Spawnpunkt beim 3D-Cursor"
+
+    def execute(self, context):
+        col_dzr = get_or_create_collection("DZR_Actors")
+        actor_type = context.scene.d2m_actor_preset
+        empty = bpy.data.objects.new(f"[ACTR] {actor_type}", None)
+        empty.empty_display_type = 'SINGLE_ARROW'
+        empty.empty_display_size = 80.0
+        empty.location = context.scene.cursor.location
+
+        empty["tp_tag"] = "ACTR"
+        empty["tp_name"] = actor_type
+        empty["tp_params"] = "0xFFFFFF00"
+        empty["tp_enemy_id"] = 0xFFFF
+
+        col_dzr.objects.link(empty)
+        for o in bpy.context.scene.objects:
+            o.select_set(False)
+
+        empty.select_set(True)
+        context.view_layer.objects.active = empty
+        return {'FINISHED'}
+
+
+class D2M_PT_MainPanel(bpy.types.Panel):
+    bl_label = "Dusk2Moon Room Studio"
+    bl_idname = "D2M_PT_main_panel"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'Dusk2Moon'
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+
+        box = layout.box()
+        box.label(text="1. Raum (.ARC oder Ordner)", icon='FILE_FOLDER')
+        box.prop(scene, "d2m_import_path", text="Quelle")
+        box.prop(scene, "d2m_export_dir", text="Export")
+        box.operator("d2m.import_room", icon='IMPORT')
+
+        box2 = layout.box()
+        box2.label(text="2. Objekte, Trigger & Türen", icon='OUTLINER_OB_EMPTY')
+        box2.prop(scene, "d2m_actor_preset", text="Typ")
+        box2.operator("d2m.add_actor", icon='ADD')
+
+        obj = context.active_object
+        if obj and "tp_tag" in obj:
+            sub = box2.box()
+            tag = obj["tp_tag"]
+            sub.label(text=f"Typ: {tag} | {obj.name}", icon='PROPERTIES')
+            if tag == "SCLS":
+                sub.prop(obj, '["tp_dest_stage"]', text="Ziel-Stage")
+                sub.prop(obj, '["tp_dest_room"]', text="Ziel-Raum")
+                sub.prop(obj, '["tp_dest_spawn"]', text="Spawn-ID")
+            else:
+                sub.prop(obj, '["tp_name"]', text="Interner Name")
+                sub.prop(obj, '["tp_params"]', text="Parameter (Hex)")
+
+        box_scls = layout.box()
+        box_scls.label(text="Szenenwechsel-Liste (SCLS)", icon='ARROW_LEFTRIGHT')
+        row = box_scls.row()
+        row.template_list("D2M_UL_SCLSList", "", scene, "d2m_scls_items", scene, "d2m_scls_index", rows=4)
+        col_btn = row.column(align=True)
+        col_btn.operator("d2m.add_scls", icon='ADD', text="")
+        col_btn.operator("d2m.remove_scls", icon='REMOVE', text="")
+
+        items = scene.d2m_scls_items
+        idx = scene.d2m_scls_index
+        if 0 <= idx < len(items):
+            item = items[idx]
+            col_edit = box_scls.column(align=True)
+            col_edit.prop(item, "stage_name")
+            row_sub = col_edit.row(align=True)
+            row_sub.prop(item, "room_no")
+            row_sub.prop(item, "spawn_id")
+            row_sub.prop(item, "fade_type")
+            row_sub.prop(item, "pad_byte")
+            box_scls.operator("d2m.apply_scls_to_trigger", icon='LINKED')
+
+        box3 = layout.box()
+        box3.label(text="3. Nintendo-Dateien bauen", icon='EXPORT')
+        box3.prop(scene, "d2m_pack_arc", text="Zu .ARC packen (Yaz0)")
+        box3.prop(scene, "d2m_rebuild_bmd", text="3D-Modell (model.bmd) neu bauen")
+        box3.operator("d2m.export_room", icon='CHECKMARK')
+
+
+
+classes = (
+    D2M_SCLS_Item,
+    D2M_UL_SCLSList,
+    D2M_OT_AddSCLS,
+    D2M_OT_RemoveSCLS,
+    D2M_OT_ApplySCLSToTrigger,
+    D2M_OT_ImportRoom,
+    D2M_OT_AddActor,
+    D2M_OT_ExportRoom,
+    D2M_PT_MainPanel,
+)
+
+
+
+def register():
+    for cls in classes:
+        bpy.utils.register_class(cls)
+    bpy.types.Scene.d2m_import_path = bpy.props.StringProperty(
+        name="Quelle (.arc oder Ordner)",
+        description="Wähle direkt eine R01_00.arc Datei oder einen entpackten Ordner",
+        subtype='FILE_PATH'
+    )
+    bpy.types.Scene.d2m_export_dir = bpy.props.StringProperty(
+        name="Export-Ordner",
+        description="Zielordner für die neu generierten Dateien",
+        subtype='DIR_PATH'
+    )
+    bpy.types.Scene.d2m_actor_preset = bpy.props.EnumProperty(
+        name="Actor-Vorlage",
+        items=[
+            ("carry00", "Krug / Topf (carry00)", "Zerbrechlicher Standard-Krug"),
+            ("carry01", "Großer Krug (carry01)", "Großer zerbrechlicher Krug"),
+            ("carry02", "Holzkiste (carry02)", "Zerbrechliche Holzkiste"),
+            ("Pumpkin", "Kürbis (Pumpkin)", "Ordon-Kürbis zum Werfen"),
+            ("tboxA0", "Schatztruhe klein (tboxA0)", "Kleine Schatztruhe"),
+            ("E_oc", "Bokoblin (E_oc)", "Standard-Bokoblin mit Keule"),
+            ("Npc_ne", "Katze (Npc_ne)", "Ordon-Katze"),
+            ("Npc_tkj", "Goldenes Huhn (Npc_tkj)", "Gleit-Huhn"),
+        ],
+        default="carry00"
+    
+    )
+    bpy.types.Scene.d2m_scls_items = bpy.props.CollectionProperty(type=D2M_SCLS_Item)
+    bpy.types.Scene.d2m_scls_index = bpy.props.IntProperty(name="SCLS Index", default=0)
+
+    bpy.types.Scene.d2m_pack_arc = bpy.props.BoolProperty(
+        name="Zu .ARC packen (Yaz0)",
+        description="Packt die exportierten Dateien automatisch über wszst.exe wieder in eine Yaz0-komprimierte .arc-Datei",
+        default=False
+    )
+    bpy.types.Scene.d2m_rebuild_bmd = bpy.props.BoolProperty(
+    name="3D-Modell (model.bmd) neu bauen",
+    description="Kompiliert Visual_Mesh über SuperBMD neu in model.bmd",
+    default=False
+    )
+
+
+
+def unregister():
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)
+    del bpy.types.Scene.d2m_import_path
+    del bpy.types.Scene.d2m_export_dir
+    del bpy.types.Scene.d2m_actor_preset
+    del bpy.types.Scene.d2m_scls_items
+    del bpy.types.Scene.d2m_scls_index
+    del bpy.types.Scene.d2m_pack_arc
+    del bpy.types.Scene.d2m_rebuild_bmd
+
+if __name__ == "__main__":
+    register()
