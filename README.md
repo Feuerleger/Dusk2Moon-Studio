@@ -134,3 +134,9 @@ Dusk2Moon-Studio/
 * [ ] **Batch Export** for multiple rooms at once
 * [ ] **Additional Locales** (e.g., French, Spanish, Japanese)
 * [ ] **Improved Error Handling** & automatic backups before overwriting files
+
+## 🐛 Bug Reports & Contributions
+
+* **🇩🇪 Deutsch:** Aktuell nehme ich noch keine fremden Code-Änderungen (Pull Requests) entgegen, da sich das Projekt noch im Aufbau befindet. **Fehlermeldungen und Feedback über den Reiter [Issues](../../issues) sind aber jederzeit willkommen!**
+* **🇬🇧 English:** I am currently not accepting external code contributions (Pull Requests) while the project is still under active development. **However, bug reports and feedback via the [Issues](../../issues) tab are always welcome!**
+
