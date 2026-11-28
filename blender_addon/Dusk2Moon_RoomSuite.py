@@ -23,6 +23,67 @@ import sys
 import bpy
 import tempfile
 
+_D2M_LANG_CACHE = {"lang": "", "strings": {}}
+
+
+def detect_studio_language():
+    addon_dir = os.path.dirname(os.path.abspath(__file__))
+    studio_cfg = os.path.join(os.path.dirname(addon_dir), "studio", "config.json")
+    if os.path.exists(studio_cfg):
+        try:
+            with open(studio_cfg, "r", encoding="utf-8") as f:
+                lang = json.load(f).get("Language", "").strip()
+                if lang:
+                    return lang
+        except Exception:
+            pass
+    return "de"
+
+
+def get_blender_locales_dir():
+    addon_dir = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(os.path.dirname(addon_dir), "studio", "locales")
+
+
+def get_available_addon_languages():
+    loc_dir = get_blender_locales_dir()
+    if os.path.exists(loc_dir):
+        langs = sorted(d for d in os.listdir(loc_dir) if os.path.isdir(os.path.join(loc_dir, d)))
+        if langs:
+            return langs
+    return ["de", "en"]
+
+def tr(key, fallback="", scene=None):
+    scn = scene or getattr(bpy.context, "scene", None)
+    lang = getattr(scn, "d2m_language", "") if scn else ""
+    if not lang:
+        lang = detect_studio_language()
+
+    if _D2M_LANG_CACHE["lang"] != lang:
+        loc_dir = get_blender_locales_dir()
+        data = {}
+        for cand_lang in ("de", lang):
+            fp = os.path.join(loc_dir, cand_lang, "blender_ui.json")
+            if os.path.exists(fp):
+                try:
+                    with open(fp, "r", encoding="utf-8-sig") as f:
+                        data.update(json.load(f))
+                except Exception as exc:
+                    print(f"[D2M] Konnte blender_ui.json nicht laden ({fp}): {exc}")
+        _D2M_LANG_CACHE["lang"] = lang
+        _D2M_LANG_CACHE["strings"] = data
+        print(f"[D2M] Addon-Sprache aktiv: '{lang}' ({len(data)} Einträge aus {loc_dir})")
+
+    return _D2M_LANG_CACHE["strings"].get(key, fallback or key)
+    
+def tr_fmt(key, fallback="", scene=None, **kwargs):
+    text = tr(key, fallback, scene=scene)
+    if kwargs:
+        try:
+            return text.format(**kwargs)
+        except Exception:
+            pass
+    return text
 
 def get_addon_config_path():
     cfg_dir = bpy.utils.user_resource("CONFIG")
@@ -54,12 +115,14 @@ def save_tool_paths(scene):
     data = {
         "wszst": bpy.path.abspath(scene.d2m_wszst_path).strip(),
         "superbmd": bpy.path.abspath(scene.d2m_superbmd_path).strip(),
+        "language": getattr(scene, "d2m_language", detect_studio_language()),
     }
     try:
         with open(cfg_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=4, ensure_ascii=False)
     except Exception as exc:
         print(f"[D2M] Fehler beim Speichern der Config: {exc}")
+
 
 
 def get_tool_path(tool_key):
@@ -132,12 +195,12 @@ class D2M_OT_InstallDependencies(bpy.types.Operator):
                 [sys.executable, "-m", "pip", "install", "--upgrade", "gclib @ git+https://github.com"],
                 check=True
             )
-
-            self.report({'INFO'}, "gclib erfolgreich in Blender installiert!")
+            self.report({'INFO'}, tr("msg_deps_ok", "gclib erfolgreich installiert!", scene=context.scene))
             return {'FINISHED'}
         except Exception as exc:
-            self.report({'ERROR'}, f"Installation fehlgeschlagen (ist Git installiert?): {exc}")
+            self.report({'ERROR'}, tr_fmt("msg_deps_err", "Pip-Fehler: {err}", scene=context.scene, err=exc))
             return {'CANCELLED'}
+
 
 class D2M_SCLS_Item(bpy.types.PropertyGroup):
     stage_name: bpy.props.StringProperty(
@@ -224,7 +287,7 @@ class D2M_OT_ApplySCLSToTrigger(bpy.types.Operator):
         obj = context.active_object
         idx = context.scene.d2m_scls_index
         if not obj or "tp_params" not in obj:
-            self.report({'WARNING'}, "Bitte zuerst eine scnChg- oder Door-Box in DZR_Actors auswählen!")
+            self.report({'WARNING'}, tr("msg_no_trigger", "Bitte wähle zuerst ein SCLS-Trigger-Objekt in der Szene aus!", scene=context.scene))
             return {'CANCELLED'}
         try:
             cur_params = int(str(obj["tp_params"]), 16)
@@ -232,8 +295,19 @@ class D2M_OT_ApplySCLSToTrigger(bpy.types.Operator):
             cur_params = 0xFFFFFFFF
         new_params = (cur_params & 0xFFFFFF00) | (idx & 0xFF)
         obj["tp_params"] = f"0x{new_params:08X}"
-        self.report({'INFO'}, f"SCLS-Index [{idx:02d}] auf '{obj.name}' gesetzt (Params: {obj['tp_params']})")
+        self.report(
+            {'INFO'},
+            tr_fmt(
+                "msg_scls_applied",
+                "SCLS-Index [{idx:02d}] auf '{name}' gesetzt (Params: {params})",
+                scene=context.scene,
+                idx=idx,
+                name=obj.name,
+                params=obj["tp_params"]
+            )
+        )
         return {'FINISHED'}
+
 
 def import_dzr(dzr_path):
     if not dzr_path or not os.path.exists(dzr_path):
@@ -501,8 +575,9 @@ class D2M_OT_ImportRoom(bpy.types.Operator):
     def execute(self, context):
         src_path = bpy.path.abspath(context.scene.d2m_import_path)
         if not os.path.exists(src_path):
-            self.report({'ERROR'}, "Die ausgewählte Datei oder der Ordner existiert nicht!")
+            self.report({'ERROR'}, tr("msg_no_source", "Bitte wähle zuerst eine .arc-Datei oder einen entpackten Raum-Ordner!", scene=context.scene))
             return {'CANCELLED'}
+
         unpacked_dir = resolve_unpacked_room_dir(src_path)
         if unpacked_dir:
             work_dir = unpacked_dir
@@ -515,8 +590,9 @@ class D2M_OT_ImportRoom(bpy.types.Operator):
             subprocess.run([get_tool_path("wszst"), "extract", src_path, "-d", extract_dir, "--overwrite"], check=True)
             work_dir = extract_dir
         else:
-            self.report({'ERROR'}, "Bitte eine gültige .arc-Datei oder einen entpackten Ordner wählen!")
+            self.report({'ERROR'}, tr("msg_no_source", "Bitte wähle zuerst eine .arc-Datei oder einen entpackten Raum-Ordner!", scene=context.scene))
             return {'CANCELLED'}
+
 
         for col_name in ("Visual_Mesh", "Collision_Mesh", "DZR_Actors"):
             if col_name in bpy.data.collections:
@@ -613,7 +689,8 @@ class D2M_OT_ImportRoom(bpy.types.Operator):
                             if m_name:
                                 m_entry = next((m for m in mats_list if isinstance(m, dict) and m.get("Name") == m_name), None)
                                 b_mat = bpy.data.materials.get(m_name) or bpy.data.materials.new(name=m_name)
-                                b_mat.use_nodes = True
+                                if hasattr(b_mat, "use_nodes"):
+                                    b_mat.use_nodes = True
 
                                 bsdf = b_mat.node_tree.nodes.get("Principled BSDF")
                                 tex_names = m_entry.get("TextureNames", []) if m_entry else []
@@ -748,8 +825,9 @@ class D2M_OT_ImportRoom(bpy.types.Operator):
         if detected_stage and detected_stage.lower() != "test_blender_export_tp":
             context.scene.d2m_overlay_stage = detected_stage
 
-        self.report({'INFO'}, "Raum erfolgreich aus .ARC in Blender geladen!")
+        self.report({'INFO'}, tr("msg_import_ok", "Raum erfolgreich geladen!", scene=context.scene))
         return {'FINISHED'}
+
 
 def export_kcl_from_collection(kcl_filepath, orig_kcl_path=None):
     import struct, bmesh
@@ -1141,8 +1219,9 @@ class D2M_OT_ExportRoom(bpy.types.Operator):
     def execute(self, context):
         base_out_dir = bpy.path.abspath(context.scene.d2m_export_dir)
         if not base_out_dir:
-            self.report({'ERROR'}, "Bitte zuerst einen Export-Ordner auswählen!")
+            self.report({'ERROR'}, tr("msg_no_export_dir", "Bitte zuerst einen Export-Ordner auswählen!", scene=context.scene))
             return {'CANCELLED'}
+
 
         src_path = bpy.path.abspath(context.scene.d2m_import_path)
         if not context.scene.d2m_pack_arc:
@@ -1183,7 +1262,8 @@ class D2M_OT_ExportRoom(bpy.types.Operator):
                     o.select_set(True)
                     if len(o.material_slots) == 0:
                         mat = bpy.data.materials.get("D2M_Default_Mat") or bpy.data.materials.new("D2M_Default_Mat")
-                        mat.use_nodes = True
+                        if hasattr(mat, "use_nodes"):
+                            mat.use_nodes = True
                         o.data.materials.append(mat)
                 bpy.context.view_layer.objects.active = next(iter(vis_meshes))
                 bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
@@ -1366,12 +1446,18 @@ class D2M_OT_ExportRoom(bpy.types.Operator):
             if os.path.exists(tmp_rarc):
                 os.remove(tmp_rarc)
 
-            self.report({'INFO'}, f"Raum-Dateien & GCFT-RARC {arc_name} erfolgreich nach {out_dir} exportiert!")
+            self.report(
+                {'INFO'},
+                tr_fmt("msg_export_ok", "Raum-Dateien & GCFT-RARC {name} erfolgreich nach {dir} exportiert!", scene=context.scene, name=arc_name, dir=out_dir)
+            )
             return {'FINISHED'}
 
-
-        self.report({'INFO'}, f"Ungepackter Raumordner '{os.path.basename(out_dir)}' erfolgreich nach {out_dir} exportiert!")
+        self.report(
+            {'INFO'},
+            tr_fmt("msg_export_unpacked_ok", "Ungepackter Raumordner '{name}' erfolgreich nach {dir} exportiert!", scene=context.scene, name=os.path.basename(out_dir), dir=out_dir)
+        )
         return {'FINISHED'}
+
 
 
 
@@ -1435,98 +1521,106 @@ class D2M_OT_SelectUnpackedDir(bpy.types.Operator):
             ):
                 setattr(context.scene, prop_id, chosen)
                 break
-        self.report({'INFO'}, f"Ungepackter Raum-Ordner gewählt: {chosen}")
+        self.report(
+            {'INFO'},
+            tr_fmt("msg_unpacked_selected", "Ungepackter Raum-Ordner gewählt: {path}", scene=context.scene, path=chosen)
+        )
         return {'FINISHED'}
 
 
+
 class D2M_PT_MainPanel(bpy.types.Panel):
-    bl_label = "Dusk2Moon Room Studio"
+    bl_label = "Dusk2Moon RoomSuite"
     bl_idname = "D2M_PT_main_panel"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = 'Dusk2Moon'
+    bl_category = "Dusk2Moon"
 
     def draw(self, context):
         layout = self.layout
         scene = context.scene
-        box = layout.box()
-        row = box.row()
-        row.prop(
-            context.scene, "d2m_show_settings",
-            icon="TRIA_DOWN" if context.scene.d2m_show_settings else "TRIA_RIGHT",
-            emboss=False
+
+        # 0. Tool-Pfade & Setup
+        box_cfg = layout.box()
+        box_cfg.prop(
+            scene, "d2m_show_settings",
+            text=tr("sec_setup", "Tool-Pfade & Setup", scene=scene),
+            icon="PREFERENCES", emboss=False
+        )
+        if scene.d2m_show_settings:
+            box_cfg.prop(scene, "d2m_language", text=tr("lbl_language", "Sprache", scene=scene))
+            box_cfg.prop(scene, "d2m_wszst_path")
+            box_cfg.prop(scene, "d2m_superbmd_path")
+            box_cfg.operator(
+                "d2m.install_dependencies",
+                text=tr("btn_install_deps", "Abhängigkeiten installieren (gclib)", scene=scene),
+                icon="IMPORT"
+            )
+
+        # 1. Raum Importieren
+        box_imp = layout.box()
+        box_imp.label(text=tr("sec_import", "1. Raum Importieren", scene=scene), icon="IMPORT")
+        box_imp.prop(scene, "d2m_import_path", text=tr("lbl_source", "Quelle", scene=scene))
+        box_imp.operator(
+            "d2m.select_unpacked_dir",
+            text=tr("btn_pick_unpacked", "Entpackten Raum-Ordner wählen...", scene=scene),
+            icon="FILE_FOLDER"
+        )
+        box_imp.operator(
+            "d2m.import_room",
+            text=tr("btn_import_room", "Raum in Blender laden", scene=scene),
+            icon="PLAY"
         )
 
-        if context.scene.d2m_show_settings:
-            box.prop(context.scene, "d2m_wszst_path")
-            box.prop(context.scene, "d2m_superbmd_path")
+        # 2. Actor & Trigger Hinzufügen
+        box_act = layout.box()
+        box_act.label(text=tr("sec_actors", "2. Actor & Trigger Hinzufügen", scene=scene), icon="OBJECT_DATA")
+        box_act.prop(scene, "d2m_actor_preset", text=tr("lbl_preset", "Vorlage", scene=scene))
+        box_act.operator(
+            "d2m.add_actor",
+            text=tr("btn_add_actor", "Actor platzieren", scene=scene),
+            icon="ADD"
+        )
 
-            box.separator()
-            try:
-                import gclib  # noqa: F401
-                box.label(text="gclib: Installiert", icon="CHECKMARK")
-            except ImportError:
-                box.label(text="gclib: Fehlt (für .ARC-Export nötig)", icon="ERROR")
-                box.operator("d2m.install_dependencies", icon="IMPORT")
-
-        box1 = layout.box()
-        box1.label(text="1. Raum (.ARC oder Ordner)", icon='FILE_FOLDER')
-        box1.prop(scene, "d2m_import_path", text="Quelle")
-        box1.operator("d2m.select_unpacked_dir", text="Ungepackten Raum-Ordner wählen (overlay)", icon="FILE_FOLDER")
-        box1.prop(scene, "d2m_export_dir", text="Export")
-        box1.operator("d2m.import_room", icon='IMPORT')
-
-        box2 = layout.box()
-        box2.label(text="2. Objekte, Trigger & Türen", icon='OUTLINER_OB_EMPTY')
-        box2.prop(scene, "d2m_actor_preset", text="Typ")
-        box2.operator("d2m.add_actor", icon='ADD')
-
-        obj = context.active_object
-        if obj and "tp_tag" in obj:
-            sub = box2.box()
-            tag = obj["tp_tag"]
-            sub.label(text=f"Typ: {tag} | {obj.name}", icon='PROPERTIES')
-            if tag == "SCLS":
-                sub.prop(obj, '["tp_dest_stage"]', text="Ziel-Stage")
-                sub.prop(obj, '["tp_dest_room"]', text="Ziel-Raum")
-                sub.prop(obj, '["tp_dest_spawn"]', text="Spawn-ID")
-            else:
-                sub.prop(obj, '["tp_name"]', text="Interner Name")
-                sub.prop(obj, '["tp_params"]', text="Parameter (Hex)")
-
+        # 3. Raumübergänge (SCLS Exits)
         box_scls = layout.box()
-        box_scls.label(text="Szenenwechsel-Liste (SCLS)", icon='ARROW_LEFTRIGHT')
+        box_scls.label(text=tr("sec_scls", "3. Raumübergänge (SCLS Exits)", scene=scene), icon="ARROW_LEFTRIGHT")
         row = box_scls.row()
-        row.template_list("D2M_UL_SCLSList", "", scene, "d2m_scls_items", scene, "d2m_scls_index", rows=4)
-        col_btn = row.column(align=True)
-        col_btn.operator("d2m.add_scls", icon='ADD', text="")
-        col_btn.operator("d2m.remove_scls", icon='REMOVE', text="")
+        row.template_list("D2M_UL_SCLSList", "", scene, "d2m_scls_items", scene, "d2m_scls_index", rows=3)
+        col = row.column(align=True)
+        col.operator("d2m.add_scls", icon="ADD", text="")
+        col.operator("d2m.remove_scls", icon="REMOVE", text="")
+        box_scls.operator(
+            "d2m.apply_scls_to_trigger",
+            text=tr("btn_apply_scls", "SCLS-Daten auf Trigger übertragen", scene=scene),
+            icon="CHECKMARK"
+        )
 
-        items = scene.d2m_scls_items
-        idx = scene.d2m_scls_index
-        if 0 <= idx < len(items):
-            item = items[idx]
-            col_edit = box_scls.column(align=True)
-            col_edit.prop(item, "stage_name")
-            row_sub = col_edit.row(align=True)
-            row_sub.prop(item, "room_no")
-            row_sub.prop(item, "spawn_id")
-            row_sub.prop(item, "fade_type")
-            row_sub.prop(item, "pad_byte")
-            box_scls.operator("d2m.apply_scls_to_trigger", icon='LINKED')
+        # 4. Raum Exportieren
+        box_exp = layout.box()
+        box_exp.label(text=tr("sec_export", "4. Raum Exportieren", scene=scene), icon="EXPORT")
+        box_exp.prop(scene, "d2m_export_dir", text=tr("lbl_export_dir", "Export", scene=scene))
+        box_exp.prop(scene, "d2m_rebuild_bmd", text=tr("chk_rebuild_bmd", "3D-Modell (model.bmd) neu bauen", scene=scene))
+        box_exp.prop(scene, "d2m_pack_arc", text=tr("chk_pack_arc", "Zu .ARC packen (Yaz0)", scene=scene))
+        box_exp.operator(
+            "d2m.export_room",
+            text=tr("btn_export_room", "Raum-Dateien exportieren", scene=scene),
+            icon="FILE_TICK"
+        )
 
-        box3 = layout.box()
-        box3.label(text="3. Nintendo-Dateien bauen", icon='EXPORT')
-        box3.prop(scene, "d2m_pack_arc", text="Zu .ARC packen (Yaz0)")
-        box3.prop(scene, "d2m_rebuild_bmd", text="3D-Modell (model.bmd) neu bauen")
-        box3.operator("d2m.export_room", icon='CHECKMARK')
-        
+        # 5. Dusklight Mod-Overlay
         box_ov = layout.box()
-        box_ov.label(text="Dusklight Mod-Overlay:", icon="EXPORT")
-        box_ov.prop(scene, "d2m_overlay_stage", text="Stage")
-        box_ov.prop(scene, "d2m_overlay_unpacked")
-        box_ov.operator("d2m.export_to_overlay", icon="FILE_TICK")
-        
+        box_ov.label(text=tr("sec_overlay", "5. Dusklight Mod-Overlay", scene=scene), icon="MODIFIER")
+        box_ov.prop(scene, "d2m_overlay_stage", text=tr("lbl_stage", "Stage", scene=scene))
+        box_ov.prop(
+            scene, "d2m_overlay_unpacked",
+            text=tr("chk_overlay_unpacked", "Ungepackt ins Overlay (statt .arc)", scene=scene)
+        )
+        box_ov.operator(
+            "d2m.export_to_overlay",
+            text=tr("btn_export_overlay", "Direkt ins Mod-Overlay exportieren", scene=scene),
+            icon="EXPORT"
+        )
 
 
 def detect_active_mod_dir():
@@ -1645,6 +1739,14 @@ classes = (
     D2M_OT_ExportToOverlay,
     D2M_PT_MainPanel,
 )
+def _on_addon_lang_update(self, context):
+    _D2M_LANG_CACHE["lang"] = ""
+    _D2M_LANG_CACHE["strings"] = {}
+    save_tool_paths(self)
+    if context and context.screen:
+        for area in context.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
 
 
 def register():
@@ -1721,6 +1823,20 @@ def register():
         description="Ziel-Stage im Mod-Overlay (z. B. R_SP01 oder F_SP103)",
         default="R_SP01"
     )
+    saved_paths = load_tool_paths()
+    avail_langs = get_available_addon_languages()
+    lang_items = [(code, code.upper(), f"Language: {code.upper()}") for code in avail_langs]
+    default_lang = saved_paths.get("language") or detect_studio_language()
+    if default_lang not in avail_langs:
+        default_lang = next(iter(avail_langs))
+
+    bpy.types.Scene.d2m_language = bpy.props.EnumProperty(
+        name="Sprache",
+        items=lang_items,
+        default=default_lang,
+        update=_on_addon_lang_update
+    )
+
 
 
 def unregister():
@@ -1730,7 +1846,8 @@ def unregister():
         "d2m_import_path", "d2m_export_dir", "d2m_actor_preset",
         "d2m_scls_items", "d2m_scls_index", "d2m_pack_arc",
         "d2m_rebuild_bmd", "d2m_wszst_path", "d2m_superbmd_path",
-        "d2m_show_settings", "d2m_overlay_unpacked", "d2m_overlay_stage"
+        "d2m_show_settings", "d2m_overlay_unpacked", "d2m_overlay_stage",
+        "d2m_language"
     ):
         if hasattr(bpy.types.Scene, prop):
             delattr(bpy.types.Scene, prop)
