@@ -93,3 +93,44 @@ Dusk2Moon-Studio/
    * **Wiimms SZS Tools (`wszst.exe`)** – for extracting and Yaz0-compressing `.arc` archives.
    * **SuperBMD (`SuperBMD.exe`)** – for converting `model.bmd` ↔ FBX/DAE.
 4. **Launch:** Run `Start_Studio.bat` and configure your local paths in **Settings** on first launch.
+
+
+---
+
+## 🗺️ Roadmap & Projektstatus / Project Status
+
+### 🇩🇪 Deutsch
+
+#### ✅ Bereits umgesetzt
+* [x] **3-Tab Datei-Explorer** (`Original`, `Import`, `Mod`) mit Live-Suche nach Dateien & Ordnern
+* [x] **Rechtsklick-Kontextmenü** (*Im Explorer öffnen*, *In Mod-Overlay kopieren*, *Löschen*)
+* [x] **Umschaltbarer Arbeitsbereich** mit Konsole/Debugging und integriertem JSON/TXT-Editor
+* [x] **Mehrsprachige Oberfläche & Datenbank** (`de` / `en`) mit Live-Sprachwechsel (`ui.json` & `tp_database.json`)
+* [x] **1-Klick Build & Launch** (`.dusk`-Paketierung und direkter Start in Dusklight)
+* [x] **Blender RoomSuite Addon** für Import (`.arc` & ungepackt), DZR/SCLS/KCL-Editing und direkten Mod-Overlay-Export
+
+#### 🚧 Geplant / In Arbeit
+* [ ] **Erweiterung der Stage- & Raum-Datenbank** (`tp_database.json`) um alle Dungeons, Sub-Räume und `res/Object/`-Modelle
+* [ ] **Visueller DZR-Pfad- & Kamera-Editor** im Blender-Addon
+* [ ] **Batch-Export** für mehrere Räume gleichzeitig
+* [ ] **Weitere Sprachen** (z. B. Französisch, Spanisch, Japanisch)
+* [ ] **Feinschliff der Fehlerbehandlung** & automatische Backup-Funktion vor dem Überschreiben
+
+---
+
+### 🇬🇧 English
+
+#### ✅ Implemented
+* [x] **3-Tab File Explorer** (`Original`, `Import`, `Mod`) with real-time file and folder search
+* [x] **Right-Click Context Menu** (*Open in Explorer*, *Copy to Mod Overlay*, *Delete*)
+* [x] **Switchable Workspace** with Console/Debugging and built-in JSON/TXT Editor
+* [x] **Multilingual UI & Database** (`en` / `de`) with live language switching (`ui.json` & `tp_database.json`)
+* [x] **One-Click Build & Launch** (`.dusk` packaging and direct launch in Dusklight)
+* [x] **Blender RoomSuite Addon** for room import (`.arc` & unpacked), DZR/SCLS/KCL editing, and direct Mod-Overlay export
+
+#### 🚧 Planned / Work in Progress
+* [ ] **Expand Stage & Room Database** (`tp_database.json`) with all dungeons, sub-rooms, and `res/Object/` assets
+* [ ] **Visual DZR Path & Camera Editor** inside the Blender addon
+* [ ] **Batch Export** for multiple rooms at once
+* [ ] **Additional Locales** (e.g., French, Spanish, Japanese)
+* [ ] **Improved Error Handling** & automatic backups before overwriting files
