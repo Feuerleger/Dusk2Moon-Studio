@@ -14,3 +14,6 @@
 *.blend1
 __pycache__/
 _temp_*/
+# Lokale Benutzereinstellungen ausschließen
+config.json
+addon_config.json

@@ -16,10 +16,66 @@ import subprocess
 import math
 import re
 from mathutils import Euler
+import json
+import os
+import subprocess
+import sys
+import bpy
 
-SUPERBMD_PATH = r"G:\GCTools\Superbmd\Superbmd.exe"
-WKCLT_PATH = r"C:\Program Files\Wiimm\SZS\wkclt.exe"
-WSZST_PATH = r"C:\Program Files\Wiimm\SZS\wszst.exe"
+
+def get_addon_config_path():
+    cfg_dir = bpy.utils.user_resource("CONFIG")
+    os.makedirs(cfg_dir, exist_ok=True)
+    return os.path.join(cfg_dir, "dusk2moon_addon_config.json")
+
+
+DEFAULT_TOOL_PATHS = {
+    "wszst": "",
+    "superbmd": "",
+}
+
+
+def load_tool_paths():
+    cfg_path = get_addon_config_path()
+    paths = dict(DEFAULT_TOOL_PATHS)
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                paths.update(data)
+        except Exception as exc:
+            print(f"[D2M] Warnung beim Laden der Config: {exc}")
+    return paths
+
+
+def save_tool_paths(scene):
+    cfg_path = get_addon_config_path()
+    data = {
+        "wszst": bpy.path.abspath(scene.d2m_wszst_path).strip(),
+        "superbmd": bpy.path.abspath(scene.d2m_superbmd_path).strip(),
+        "kcl_tool": bpy.path.abspath(scene.d2m_kcl_path).strip(),
+    }
+    try:
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=4, ensure_ascii=False)
+    except Exception as exc:
+        print(f"[D2M] Fehler beim Speichern der Config: {exc}")
+
+
+def get_tool_path(tool_key):
+    """Gibt den aktuellen Pfad aus der Scene (oder aus der Config) zurück."""
+    scn = getattr(bpy.context, "scene", None)
+    prop_map = {
+        "wszst": "d2m_wszst_path",
+        "superbmd": "d2m_superbmd_path",
+        "kcl_tool": "d2m_kcl_path",
+    }
+    if scn and prop_map.get(tool_key) and hasattr(scn, prop_map[tool_key]):
+        val = bpy.path.abspath(getattr(scn, prop_map[tool_key])).strip()
+        if val:
+            return val
+    return load_tool_paths().get(tool_key, "")
 
 
 def get_or_create_collection(name):
@@ -67,6 +123,22 @@ def find_file_recursive(root_dir, target_filename):
 def _mark_scls_modified(self, context):
     self["modified"] = True
 
+class D2M_OT_InstallDependencies(bpy.types.Operator):
+    bl_idname = "d2m.install_dependencies"
+    bl_label = "gclib automatisch installieren"
+    bl_description = "Installiert LagoLunatics gclib direkt in Blenders Python-Umgebung"
+
+    def execute(self, context):
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--upgrade", "gclib @ git+https://github.com"],
+                check=True
+            )
+            self.report({'INFO'}, "gclib erfolgreich in Blender installiert!")
+            return {'FINISHED'}
+        except Exception as exc:
+            self.report({'ERROR'}, f"Installation fehlgeschlagen (ist Git installiert?): {exc}")
+            return {'CANCELLED'}
 
 class D2M_SCLS_Item(bpy.types.PropertyGroup):
     stage_name: bpy.props.StringProperty(
@@ -432,15 +504,15 @@ class D2M_OT_ImportRoom(bpy.types.Operator):
         if not os.path.exists(src_path):
             self.report({'ERROR'}, "Die ausgewählte Datei oder der Ordner existiert nicht!")
             return {'CANCELLED'}
-
-        if os.path.isfile(src_path) and src_path.lower().endswith(".arc"):
-            extract_dir = os.path.splitext(src_path)[0] + "_extracted"
+        unpacked_dir = resolve_unpacked_room_dir(src_path)
+        if unpacked_dir:
+            work_dir = unpacked_dir
+        elif os.path.isfile(src_path) and src_path.lower().endswith(".arc"):
+            extract_dir = os.path.splitext(src_path) + "_extracted"
             if os.path.exists(extract_dir):
                 shutil.rmtree(extract_dir)
-            subprocess.run([WSZST_PATH, "extract", src_path, "-d", extract_dir, "--overwrite"], check=True)
+            subprocess.run([get_tool_path("wszst"), "extract", src_path, "-d", extract_dir, "--overwrite"], check=True)
             work_dir = extract_dir
-        elif os.path.isdir(src_path):
-            work_dir = src_path
         else:
             self.report({'ERROR'}, "Bitte eine gültige .arc-Datei oder einen entpackten Ordner wählen!")
             return {'CANCELLED'}
@@ -454,7 +526,7 @@ class D2M_OT_ImportRoom(bpy.types.Operator):
             # 1. model.bmd suchen und über SuperBMD als .dae laden
         bmd_path = find_file_recursive(work_dir, "model.bmd")
         if bmd_path:
-            subprocess.run([SUPERBMD_PATH, bmd_path], cwd=os.path.dirname(bmd_path), check=True)
+            subprocess.run([get_tool_path("superbmd"), bmd_path], cwd=os.path.dirname(bmd_path), check=True)
             dae_path = os.path.splitext(bmd_path)[0] + ".dae"
             
             if os.path.exists(dae_path):
@@ -952,7 +1024,7 @@ def update_stage_obja_if_needed(src_room_arc, export_dir):
         shutil.rmtree(temp_stg_dir)
 
     subprocess.run(
-        [WSZST_PATH, "extract", stg_arc_src, "-d", temp_stg_dir, "--overwrite"],
+        [get_tool_path("wszst"), "extract", stg_arc_src, "-d", temp_stg_dir, "--overwrite"],
         creationflags=0x08000000 if os.name == "nt" else 0,
         capture_output=True
     )
@@ -1031,7 +1103,7 @@ def update_stage_obja_if_needed(src_room_arc, export_dir):
         os.remove(stg_arc_out)
 
     subprocess.run(
-        [WSZST_PATH, "create", temp_stg_dir, "-d", stg_arc_out, "--yaz0", "--overwrite"],
+        [get_tool_path("wszst"), "create", temp_stg_dir, "-d", stg_arc_out, "--yaz0", "--overwrite"],
         creationflags=0x08000000 if os.name == "nt" else 0,
         capture_output=True
     )
@@ -1142,7 +1214,7 @@ class D2M_OT_ExportRoom(bpy.types.Operator):
 
             mat_json = find_file_recursive(extract_dir, "materials.json") or find_file_recursive(extract_dir, "model_materials.json")
             tex_headers = find_file_recursive(extract_dir, "tex_headers.json") or find_file_recursive(extract_dir, "model_tex_headers.json")
-            cmd = [SUPERBMD_PATH, fbx_temp, bmd_out, "--rotate"]
+            cmd = [get_tool_path("superbmd"), fbx_temp, bmd_out, "--rotate"]
             if mat_json and os.path.exists(mat_json):
                 cmd += ["--mat", mat_json]
             if tex_headers and os.path.exists(tex_headers):
@@ -1194,7 +1266,7 @@ class D2M_OT_ExportRoom(bpy.types.Operator):
                 from gclib.rarc import RARC
 
                 tmp_rarc = os.path.join(out_dir, "_temp_uncomp.rarc")
-                subprocess.run([WSZST_PATH, "decompress", src_path, "-d", tmp_rarc, "--overwrite"], check=True)
+                subprocess.run([get_tool_path("wszst"), "decompress", src_path, "-d", tmp_rarc, "--overwrite"], check=True)
 
                 with open(tmp_rarc, "rb") as af:
                     rarc = RARC(BytesIO(af.read()))
@@ -1218,7 +1290,7 @@ class D2M_OT_ExportRoom(bpy.types.Operator):
 
                 arc_name = os.path.basename(src_path)
                 arc_out = os.path.join(out_dir, arc_name)
-                subprocess.run([WSZST_PATH, "compress", tmp_rarc, "-d", arc_out, "--yaz0", "--overwrite"], check=True)
+                subprocess.run([get_tool_path("wszst"), "compress", tmp_rarc, "-d", arc_out, "--yaz0", "--overwrite"], check=True)
                 if os.path.exists(tmp_rarc):
                     os.remove(tmp_rarc)
 
@@ -1261,6 +1333,43 @@ class D2M_OT_AddActor(bpy.types.Operator):
         empty.select_set(True)
         context.view_layer.objects.active = empty
         return {'FINISHED'}
+        
+def resolve_unpacked_room_dir(src_path):
+    """Gibt das Raum-Basisverzeichnis zurück, wenn src_path ein ungepackter Ordner oder eine lose Raumdatei ist."""
+    if os.path.isdir(src_path):
+        return src_path
+    if os.path.isfile(src_path) and src_path.lower().endswith((".dzr", ".bmd", ".kcl")):
+        parent = os.path.dirname(src_path)
+        if os.path.basename(parent).lower() in ("dzr", "bmdr", "kcl", "plc"):
+            return os.path.dirname(parent)
+        return parent
+    return ""
+
+
+class D2M_OT_SelectUnpackedDir(bpy.types.Operator):
+    bl_idname = "d2m.select_unpacked_dir"
+    bl_label = "Ungepackten Raum-Ordner wählen"
+    bl_description = "Wählt einen entpackten Raum-Ordner aus overlay/ (mit dzr/, bmdr/, kcl/ oder losen Dateien)"
+
+    directory: bpy.props.StringProperty(subtype='DIR_PATH')
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        chosen = bpy.path.abspath(self.directory).rstrip("\\/")
+        for prop_id, prop_def in bpy.types.Scene.bl_rna.properties.items():
+            if (
+                prop_id.startswith("d2m_")
+                and prop_def.type == 'STRING'
+                and prop_def.subtype == 'FILE_PATH'
+                and not any(k in prop_id for k in ("wszst", "superbmd", "export"))
+            ):
+                setattr(context.scene, prop_id, chosen)
+                break
+        self.report({'INFO'}, f"Ungepackter Raum-Ordner gewählt: {chosen}")
+        return {'FINISHED'}
 
 
 class D2M_PT_MainPanel(bpy.types.Panel):
@@ -1273,12 +1382,32 @@ class D2M_PT_MainPanel(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         scene = context.scene
-
         box = layout.box()
-        box.label(text="1. Raum (.ARC oder Ordner)", icon='FILE_FOLDER')
-        box.prop(scene, "d2m_import_path", text="Quelle")
-        box.prop(scene, "d2m_export_dir", text="Export")
-        box.operator("d2m.import_room", icon='IMPORT')
+        row = box.row()
+        row.prop(
+            context.scene, "d2m_show_settings",
+            icon="TRIA_DOWN" if context.scene.d2m_show_settings else "TRIA_RIGHT",
+            emboss=False
+        )
+
+        if context.scene.d2m_show_settings:
+            box.prop(context.scene, "d2m_wszst_path")
+            box.prop(context.scene, "d2m_superbmd_path")
+
+            box.separator()
+            try:
+                import gclib  # noqa: F401
+                box.label(text="gclib: Installiert", icon="CHECKMARK")
+            except ImportError:
+                box.label(text="gclib: Fehlt (für .ARC-Export nötig)", icon="ERROR")
+                box.operator("d2m.install_dependencies", icon="IMPORT")
+
+        box1 = layout.box()
+        box1.label(text="1. Raum (.ARC oder Ordner)", icon='FILE_FOLDER')
+        box1.prop(scene, "d2m_import_path", text="Quelle")
+        box1.operator("d2m.select_unpacked_dir", text="Ungepackten Raum-Ordner wählen (overlay)", icon="FILE_FOLDER")
+        box1.prop(scene, "d2m_export_dir", text="Export")
+        box1.operator("d2m.import_room", icon='IMPORT')
 
         box2 = layout.box()
         box2.label(text="2. Objekte, Trigger & Türen", icon='OUTLINER_OB_EMPTY')
@@ -1337,6 +1466,7 @@ classes = (
     D2M_OT_AddActor,
     D2M_OT_ExportRoom,
     D2M_PT_MainPanel,
+    D2M_OT_SelectUnpackedDir,
 )
 
 
@@ -1382,6 +1512,30 @@ def register():
     description="Kompiliert Visual_Mesh über SuperBMD neu in model.bmd",
     default=False
     )
+    saved_paths = load_tool_paths()
+
+    bpy.types.Scene.d2m_wszst_path = bpy.props.StringProperty(
+        name="wszst.exe",
+        subtype='FILE_PATH',
+        default=saved_paths.get("wszst", ""),
+        update=lambda self, ctx: save_tool_paths(self)
+    )
+    bpy.types.Scene.d2m_superbmd_path = bpy.props.StringProperty(
+        name="SuperBMD.exe",
+        subtype='FILE_PATH',
+        default=saved_paths.get("superbmd", ""),
+        update=lambda self, ctx: save_tool_paths(self)
+    )
+    bpy.types.Scene.d2m_kcl_path = bpy.props.StringProperty(
+        name="KCL-Tool",
+        subtype='FILE_PATH',
+        default=saved_paths.get("kcl_tool", ""),
+        update=lambda self, ctx: save_tool_paths(self)
+    )
+    bpy.types.Scene.d2m_show_settings = bpy.props.BoolProperty(
+        name="Tool-Pfade & Setup",
+        default=False
+    )
 
 
 
@@ -1398,3 +1552,37 @@ def unregister():
 
 if __name__ == "__main__":
     register()
+    print("[D2M] Addon registriert. sys.argv =", sys.argv)
+
+    if "--" in sys.argv:
+        extra_args = sys.argv[sys.argv.index("--") + 1:]
+        if "--arc" in extra_args:
+            arc_idx = extra_args.index("--arc") + 1
+            if arc_idx < len(extra_args):
+                passed_file = extra_args[arc_idx]
+                print("[D2M] Übergebene Datei:", passed_file)
+
+                
+                # Nur echte FILE_PATH-StringProperties (keine Enum-Dropdowns!) prüfen
+                for prop_id, prop_def in bpy.types.Scene.bl_rna.properties.items():
+                    if (
+                        prop_id.startswith("d2m_")
+                        and prop_def.type == 'STRING'
+                        and prop_def.subtype == 'FILE_PATH'
+                        and not any(k in prop_id for k in ("wszst", "superbmd", "export"))
+                    ):
+                        setattr(bpy.context.scene, prop_id, passed_file)
+                        print(f"[D2M] {prop_id} = {passed_file}")
+                        break
+
+                def _auto_import():
+                    if hasattr(bpy.ops, "d2m"):
+                        for op_name in dir(bpy.ops.d2m):
+                            if "import" in op_name.lower():
+                                print(f"[D2M] Starte Auto-Import: bpy.ops.d2m.{op_name}()")
+                                getattr(bpy.ops.d2m, op_name)()
+                                break
+                    return None
+
+                bpy.app.timers.register(_auto_import, first_interval=0.5)
+
