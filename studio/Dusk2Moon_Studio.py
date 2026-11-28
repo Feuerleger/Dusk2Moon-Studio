@@ -9,7 +9,99 @@ import webbrowser
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
+def get_available_languages():
+    studio_dir = os.path.dirname(os.path.abspath(__file__))
+    locales_dir = os.path.join(studio_dir, "locales")
+    if not os.path.exists(locales_dir):
+        return ["de"]
+    langs = sorted(
+        d for d in os.listdir(locales_dir)
+        if os.path.isdir(os.path.join(locales_dir, d))
+    )
+    return langs or ["de"]
 
+
+def load_tp_database(lang="de"):
+    studio_dir = os.path.dirname(os.path.abspath(__file__))
+    locales_dir = os.path.join(studio_dir, "locales")
+
+    cand = os.path.join(locales_dir, lang, "tp_database.json")
+    if not os.path.exists(cand):
+        cand = os.path.join(locales_dir, "de", "tp_database.json")
+
+    if os.path.exists(cand):
+        try:
+            with open(cand, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as exc:
+            print(f"[WARN] Konnte Sprachdatenbank nicht laden ({cand}): {exc}")
+    return {"stages": {}, "rooms": {}, "objects": {}, "labels": {}}
+
+
+def describe_tp_stage_or_room(filepath, db):
+    norm = os.path.normpath(filepath)
+    parts = [p.upper() for p in norm.split(os.sep)]
+    base_name, _ = os.path.splitext(os.path.basename(norm))
+    base_name = base_name.upper()
+
+    stages = db.get("stages", {})
+    rooms = db.get("rooms", {})
+    objects = db.get("objects", {})
+    labels = db.get("labels", {})
+
+    # 1. Prüfen, ob es ein bekanntes Object aus res/Object/ ist
+    if "OBJECT" in parts and base_name in objects:
+        return f"Object {base_name}: {objects[base_name]}"
+
+    # 2. Passende Stage im Pfad suchen
+    stage_code = ""
+    for p in parts:
+        if p in stages:
+            stage_code = p
+            break
+
+    if not stage_code:
+        return ""
+
+    stage_desc = stages[stage_code]
+    st_lbl = labels.get("stage_prefix", "Stage")
+    rm_lbl = labels.get("room_prefix", "Raum")
+
+    if base_name == stage_code:
+        return f"{st_lbl} {stage_code}: {stage_desc}"
+
+    if base_name == "STG_00":
+        stg_txt = labels.get("stg_00_desc", "Globale Stage-Hauptdatei")
+        return f"{st_lbl} {stage_code} ({stage_desc}) ➔ {stg_txt}"
+
+    if base_name.startswith("R") and "_" in base_name:
+        room_desc = rooms.get(f"{stage_code}/{base_name}")
+        if room_desc:
+            return f"{stage_code} ({stage_desc}) ➔ {rm_lbl} {base_name}: {room_desc}"
+        return f"{stage_code} ({stage_desc}) ➔ {rm_lbl} {base_name}"
+
+    return f"{st_lbl} {stage_code}: {stage_desc}"
+
+def load_ui_strings(lang="de"):
+    studio_dir = os.path.dirname(os.path.abspath(__file__))
+    locales_dir = os.path.join(studio_dir, "locales")
+    defaults = {}
+    de_file = os.path.join(locales_dir, "de", "ui.json")
+    if os.path.exists(de_file):
+        try:
+            with open(de_file, "r", encoding="utf-8") as f:
+                defaults.update(json.load(f))
+        except Exception:
+            pass
+
+    lang_file = os.path.join(locales_dir, lang, "ui.json")
+    if lang != "de" and os.path.exists(lang_file):
+        try:
+            with open(lang_file, "r", encoding="utf-8") as f:
+                defaults.update(json.load(f))
+        except Exception as exc:
+            print(f"[WARN] Konnte ui.json nicht laden ({lang_file}): {exc}")
+    return defaults
 
 class Dusk2MoonStudio(tk.Tk):
     def __init__(self):
@@ -17,7 +109,6 @@ class Dusk2MoonStudio(tk.Tk):
         self.title("Dusk2Moon Modding Studio")
         self.geometry("1280x760")
         self.configure(bg="#F2F2F2")
-
         self.config_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
         self.paths = {
             "Original": "",
@@ -27,19 +118,37 @@ class Dusk2MoonStudio(tk.Tk):
             "Dusklight": "",
             "SoundTool": "",
             "ModTarget": "local",
+            "Language": "de",
         }
 
         self.active_tab = tk.StringVar(value="Original")
         has_config = self.load_config()
+        self.tp_db = load_tp_database(self.paths.get("Language", "de"))
+        self.ui_strings = load_ui_strings(self.paths.get("Language", "de"))
         self._apply_modern_theme()
         self._build_topbar()
         self._build_main_area()
+
 
         if not has_config:
             self.after(150, lambda: self.on_settings(first_setup=True))
         else:
             self.switch_tree_tab("Original")
+        self._apply_ui_language()    
+    def t(self, key, fallback=""):
+        return self.ui_strings.get(key, fallback or key)
+    def log(self, key, fallback="", **kwargs):
+        msg = self.t(key, fallback)
+        if kwargs:
+            try:
+                msg = msg.format(**kwargs)
+            except Exception:
+                pass
+        if hasattr(self, "workspace_text"):
+            self.workspace_text.insert("end", f"\n{msg}\n")
+            self.workspace_text.see("end")
 
+    
     def load_config(self):
         if os.path.exists(self.config_file):
             try:
@@ -58,6 +167,15 @@ class Dusk2MoonStudio(tk.Tk):
                 json.dump(self.paths, f, indent=4, ensure_ascii=False)
         except Exception as exc:
             messagebox.showerror("Fehler beim Speichern", f"config.json konnte nicht gespeichert werden:\n{exc}")
+    def _update_status_bar(self):
+        if not hasattr(self, "status_label"):
+            return
+        tab = self.active_tab.get()
+        path = self.paths.get(tab, "-")
+        t_key = "target_short_appdata" if self.paths.get("ModTarget") == "appdata" else "target_short_local"
+        self.status_label.configure(
+            text=self.t("status_bar").format(tab=tab, path=path, target=self.t(t_key))
+        )
 
     def _apply_modern_theme(self):
         self.colors = {
@@ -130,39 +248,39 @@ class Dusk2MoonStudio(tk.Tk):
         tk.Frame(self, bg=self.colors["border"], height=1).pack(side="top", fill="x")
 
         # Dropdown-Menü "Neu ▾"
-        new_mb = tk.Menubutton(
-            topbar, text="Neu ▾",
+        self.new_mb = tk.Menubutton(
+            topbar, text=self.t("menu_new", "Neu ▾"),
             bg=self.colors["bg_panel"], fg=self.colors["text"],
             activebackground=self.colors["bg_hover"], activeforeground="#FFFFFF",
-            relief="flat", bd=0, padx=12, pady=8, cursor="hand2",
+            relief="flat", bd=0, padx=8, pady=8, cursor="hand2",
             font=("Segoe UI", 9, "bold")
         )
-        new_menu = tk.Menu(
-            new_mb, tearoff=0,
+        self.new_menu = tk.Menu(
+            self.new_mb, tearoff=0,
             bg=self.colors["bg_elevated"], fg=self.colors["text"],
             activebackground=self.colors["accent"], activeforeground="#FFFFFF",
             font=("Segoe UI", 9)
         )
-        new_menu.add_command(
-            label="1. Dusklight Mod-Template erstellen",
+        self.new_menu.add_command(
+            label=self.t("new_template"),
             command=self.on_download_mod_template
         )
-        new_menu.add_command(
-            label="2. Einfachen Overlay-Mod erstellen (overlay, res, mod.json)",
+        self.new_menu.add_command(
+            label=self.t("new_overlay"),
             command=self.on_create_overlay_mod
         )
-        new_mb.configure(menu=new_menu)
-        new_mb.pack(side="left", padx=(8, 2), pady=6)
+        self.new_mb.configure(menu=self.new_menu)
+        self.new_mb.pack(side="left", padx=(8, 2), pady=6)
 
-        for label, cmd in (
-            ("Bearbeiten", self.on_edit),
-            ("Einstellungen", self.on_settings),
-            ("Addon-Setup", self.on_blender_setup),
-            ("Debugging", self.on_debugging),
+        self.top_menu_btns = {}
+        for key, cmd in (
+            ("menu_edit", self.on_edit),
+            ("menu_settings", self.on_settings),
+            ("menu_addon_setup", self.on_blender_setup),
+            ("menu_debugging", self.on_debugging),
         ):
-
             btn = tk.Button(
-                topbar, text=label, command=cmd,
+                topbar, text=self.t(key), command=cmd,
                 bg=self.colors["bg_panel"], fg=self.colors["text"],
                 activebackground=self.colors["bg_hover"], activeforeground="#FFFFFF",
                 relief="flat", bd=0, padx=10, pady=8, cursor="hand2",
@@ -171,22 +289,27 @@ class Dusk2MoonStudio(tk.Tk):
             btn.bind("<Enter>", lambda _e, b=btn: b.configure(bg=self.colors["bg_hover"]))
             btn.bind("<Leave>", lambda _e, b=btn: b.configure(bg=self.colors["bg_panel"]))
             btn.pack(side="left", padx=2, pady=6)
+            self.top_menu_btns[key] = btn
 
         # Vertikaler Trenner
         tk.Frame(topbar, bg=self.colors["border"], width=1).pack(side="left", fill="y", padx=10, pady=8)
 
         # Haupt-Workflow-Buttons
-        self._make_flat_button(
-            topbar, "▶ Mod in Dusklight testen", self.launch_dusklight, primary=True
-        ).pack(side="left", padx=4, pady=7)
+        self.btn_dusklight = self._make_flat_button(
+            topbar, self.t("btn_test_dusklight"), self.launch_dusklight, primary=True
+        )
+        self.btn_dusklight.pack(side="left", padx=4, pady=7)
 
-        self._make_flat_button(
-            topbar, "Arc / Model in Blender laden", self.launch_blender
-        ).pack(side="left", padx=4, pady=7)
+        self.btn_blender = self._make_flat_button(
+            topbar, self.t("btn_load_blender"), self.launch_blender
+        )
+        self.btn_blender.pack(side="left", padx=4, pady=7)
 
-        self._make_flat_button(
-            topbar, "Sound-Arc öffnen", self.launch_sound_tool
-        ).pack(side="left", padx=4, pady=7)
+        self.btn_sound = self._make_flat_button(
+            topbar, self.t("btn_open_sound"), self.launch_sound_tool
+        )
+        self.btn_sound.pack(side="left", padx=4, pady=7)
+
 
         # Rechts: Hilfe & Schließen
         close_btn = tk.Button(
@@ -198,16 +321,55 @@ class Dusk2MoonStudio(tk.Tk):
         close_btn.bind("<Enter>", lambda _e: close_btn.configure(bg=self.colors["danger"], fg="#FFFFFF"))
         close_btn.bind("<Leave>", lambda _e: close_btn.configure(bg=self.colors["bg_panel"], fg=self.colors["text_muted"]))
         close_btn.pack(side="right", fill="y")
+        # Rechts: Sprach-Menü (🌐 DE ▾)
+        lang_names = {
+            "de": "Deutsch (de)",
+            "en": "English (en)",
+            "fr": "Français (fr)",
+            "es": "Español (es)",
+            "ja": "日本語 (ja)",
+        }
+        cur_lang = self.paths.get("Language", "de")
+        self.lang_mb = tk.Menubutton(
+            topbar,
+            text=f"🌐 {cur_lang.upper()} ▾",
+            bg=self.colors["bg_panel"],
+            fg=self.colors["text_muted"],
+            activebackground=self.colors["bg_hover"],
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            padx=10,
+            cursor="hand2",
+            font=("Segoe UI", 8, "bold")
+        )
+        lang_menu = tk.Menu(
+            self.lang_mb,
+            tearoff=0,
+            bg=self.colors["bg_elevated"],
+            fg=self.colors["text"],
+            activebackground=self.colors["accent"],
+            activeforeground="#FFFFFF",
+            font=("Segoe UI", 9)
+        )
+        for code in get_available_languages():
+            label = lang_names.get(code.lower(), code.upper())
+            lang_menu.add_command(
+                label=label,
+                command=lambda c=code: self._change_language(c)
+            )
+        self.lang_mb.configure(menu=lang_menu)
+        self.lang_mb.pack(side="right", fill="y", padx=(0, 4))
 
-        help_btn = tk.Button(
-            topbar, text="Hilfe", command=self.on_help,
+        self.help_btn = tk.Button(
+            topbar, text=self.t("menu_help"), command=self.on_help,
             bg=self.colors["bg_panel"], fg=self.colors["text_muted"],
             activebackground=self.colors["bg_hover"], activeforeground="#FFFFFF",
             relief="flat", bd=0, padx=12, cursor="hand2", font=("Segoe UI", 9)
         )
-        help_btn.bind("<Enter>", lambda _e: help_btn.configure(bg=self.colors["bg_hover"], fg="#FFFFFF"))
-        help_btn.bind("<Leave>", lambda _e: help_btn.configure(bg=self.colors["bg_panel"], fg=self.colors["text_muted"]))
-        help_btn.pack(side="right", fill="y")
+        self.help_btn.bind("<Enter>", lambda _e: self.help_btn.configure(bg=self.colors["bg_hover"], fg="#FFFFFF"))
+        self.help_btn.bind("<Leave>", lambda _e: self.help_btn.configure(bg=self.colors["bg_panel"], fg=self.colors["text_muted"]))
+        self.help_btn.pack(side="right", fill="y")
 
     def _build_main_area(self):
         # Statusleiste unten zuerst reservieren
@@ -338,13 +500,13 @@ class Dusk2MoonStudio(tk.Tk):
         ws_tabbar.pack_propagate(False)
 
         self.ws_tab_buttons = {}
-        for tab_id, tab_title in (
-            ("console", "Konsole / Debugging"),
-            ("editor", "JSON / TXT Editor"),
+        for tab_id, key in (
+            ("console", "tab_console"),
+            ("editor", "tab_editor"),
         ):
             btn = tk.Button(
                 ws_tabbar,
-                text=tab_title,
+                text=self.t(key),
                 command=lambda tid=tab_id: self.switch_workspace_tab(tid),
                 bg=self.colors["bg_panel"],
                 fg=self.colors["text_muted"],
@@ -415,13 +577,15 @@ class Dusk2MoonStudio(tk.Tk):
         )
         self.editor_file_label.pack(side="left", fill="both", expand=True)
 
-        self._make_flat_button(
-            editor_toolbar, "✨ JSON formatieren", self._format_editor_json
-        ).pack(side="right", padx=(4, 10), pady=4)
+        self.btn_editor_format = self._make_flat_button(
+            editor_toolbar, self.t("btn_format_json"), self._format_editor_json
+        )
+        self.btn_editor_format.pack(side="right", padx=(4, 10), pady=4)
 
-        self._make_flat_button(
-            editor_toolbar, "💾 Speichern (Strg+S)", self._save_editor_file, primary=True
-        ).pack(side="right", padx=4, pady=4)
+        self.btn_editor_save = self._make_flat_button(
+            editor_toolbar, self.t("btn_save"), self._save_editor_file, primary=True
+        )
+        self.btn_editor_save.pack(side="right", padx=4, pady=4)
 
         tk.Frame(self.editor_frame, bg=self.colors["border"], height=1).pack(side="top", fill="x")
 
@@ -445,9 +609,6 @@ class Dusk2MoonStudio(tk.Tk):
         self.editor_text.bind("<Control-s>", lambda _e: self._save_editor_file())
 
         self.switch_workspace_tab("console")
-
-        paned.add(explorer_box, minsize=220)
-        paned.add(workspace, minsize=400)
 
         paned.add(explorer_box, minsize=220)
         paned.add(workspace, minsize=400)
@@ -483,7 +644,8 @@ class Dusk2MoonStudio(tk.Tk):
             self.status_label.configure(
                 text=f"Aktiver Tab: {tab_name} ({root_dir or 'nicht gesetzt'})   |   Mod-Ziel: {target_txt}"
             )
-
+        self._update_status_bar()
+        
     def populate_tree(self, root_path):
         self.tree.delete(*self.tree.get_children())
         if not root_path or not os.path.exists(root_path):
@@ -576,9 +738,12 @@ class Dusk2MoonStudio(tk.Tk):
         if not vals:
             return
         children = self.tree.get_children(node)
-        if len(children) == 1 and self.tree.item(children, "text") == "...":
-            self.tree.delete(children)
-            self._insert_children(node, vals)
+        if len(children) == 1:
+            first_child = next(iter(children))
+            if self.tree.item(first_child, "text") == "...":
+                self.tree.delete(first_child)
+                self._insert_children(node, next(iter(vals)))
+
 
     def switch_workspace_tab(self, tab_id):
         for tid, btn in self.ws_tab_buttons.items():
@@ -647,7 +812,7 @@ class Dusk2MoonStudio(tk.Tk):
             with open(self.current_editor_file, "w", encoding="utf-8") as f:
                 f.write(content)
             self.editor_file_label.configure(text=f"Datei: {self.current_editor_file}  [Gespeichert]")
-            self.workspace_text.insert("end", f"\n[SAVE] Datei gespeichert: {self.current_editor_file}\n")
+            self.log("log_file_saved", path=self.current_editor_file)
         except Exception as exc:
             messagebox.showerror("Speichern fehlgeschlagen", f"Konnte Datei nicht speichern:\n{exc}")
 
@@ -658,22 +823,34 @@ class Dusk2MoonStudio(tk.Tk):
             return
 
         sel_path = next(iter(vals))
+        tp_info = describe_tp_stage_or_room(sel_path, self.tp_db)
 
         if os.path.isfile(sel_path):
             size_kb = os.path.getsize(sel_path) / 1024
-            self.info_label.configure(text=f"{os.path.basename(sel_path)} ({size_kb:.1f} KB)")
+            header = f"{os.path.basename(sel_path)} ({size_kb:.1f} KB)"
+            if tp_info:
+                header = f"{tp_info}  |  {header}"
+            self.info_label.configure(text=header)
 
             text_exts = {".json", ".in", ".txt", ".cpp", ".hpp", ".h", ".c", ".py", ".md", ".log", ".cmake"}
             _, ext = os.path.splitext(sel_path)
             if ext.lower() in text_exts or os.path.basename(sel_path).lower() == "cmakelists.txt":
                 self._open_file_in_editor(sel_path)
+            elif tp_info:
+                self.workspace_text.insert("end", f"\n[INFO] {tp_info}\n")
         else:
-            self.info_label.configure(text=f"Ordner: {os.path.basename(sel_path)}")
+            header = f"Ordner: {os.path.basename(sel_path)}"
+            if tp_info:
+                header = tp_info
+                self.workspace_text.insert("end", f"\n[INFO] {tp_info}\n")
+            self.info_label.configure(text=header)
 
     def get_selected_path(self):
         node = self.tree.focus()
         vals = self.tree.item(node, "values")
-        return vals if vals else ""
+        return next(iter(vals)) if vals else ""
+
+        
     def _build_tree_context_menu(self):
         self.tree_menu = tk.Menu(
             self, tearoff=0,
@@ -682,18 +859,19 @@ class Dusk2MoonStudio(tk.Tk):
             font=("Segoe UI", 9)
         )
         self.tree_menu.add_command(
-            label="📂 Im Windows Explorer öffnen",
+            label=self.t("ctx_open_explorer"),
             command=self._ctx_open_in_explorer
         )
         self.tree_menu.add_command(
-            label="📥 In Mod-Overlay kopieren",
+            label=self.t("ctx_copy_overlay"),
             command=self._ctx_copy_to_mod_overlay
         )
         self.tree_menu.add_separator()
         self.tree_menu.add_command(
-            label="🗑️ Datei / Ordner löschen",
+            label=self.t("ctx_delete"),
             command=self._ctx_delete_item
         )
+
         self.tree.bind("<Button-3>", self._on_tree_right_click)
 
     def _on_tree_right_click(self, event):
@@ -745,7 +923,7 @@ class Dusk2MoonStudio(tk.Tk):
                 os.makedirs(os.path.dirname(dst_path), exist_ok=True)
                 shutil.copy2(norm, dst_path)
 
-            self.workspace_text.insert("end", f"\n[COPY] Ins Mod-Overlay kopiert:\n       {dst_path}\n")
+            self.log("log_copied_overlay", path=dst_path)
             if self.active_tab.get() == "Mod":
                 self.switch_tree_tab("Mod")
         except Exception as exc:
@@ -761,7 +939,7 @@ class Dusk2MoonStudio(tk.Tk):
             messagebox.showwarning("Nicht erlaubt", "Der Hauptordner des Tabs selbst kann nicht gelöscht werden.")
             return
 
-        kind = "Ordner" if os.path.isdir(sel) else "Datei"
+        kind = self.t("kind_folder") if os.path.isdir(sel) else self.t("kind_file")
         if not messagebox.askyesno("Löschen bestätigen", f"Möchtest du diese {kind} wirklich endgültig löschen?\n\n{sel}"):
             return
 
@@ -770,7 +948,7 @@ class Dusk2MoonStudio(tk.Tk):
                 shutil.rmtree(sel)
             else:
                 os.remove(sel)
-            self.workspace_text.insert("end", f"\n[DEL] {kind} gelöscht: {sel}\n")
+            self.log("log_deleted", kind=kind, path=sel)
             self.switch_tree_tab(self.active_tab.get())
         except Exception as exc:
             messagebox.showerror("Löschen fehlgeschlagen", f"Konnte {kind} nicht löschen:\n{exc}")
@@ -867,7 +1045,7 @@ class Dusk2MoonStudio(tk.Tk):
                 pass
 
         dusk_out_path = os.path.join(target_mods_dir, f"{pkg_name}.dusk")
-        self.workspace_text.insert("end", f"\n[PACK] Packe '{pkg_name}' im Hintergrund...\n")
+        self.log("log_pack_dusk", out=dusk_out_path)
 
         def worker():
             try:
@@ -901,7 +1079,7 @@ class Dusk2MoonStudio(tk.Tk):
                         )
                         return
                     os.startfile(dusk_exe)
-                    self.workspace_text.insert("end", "[START] Dusklight gestartet!\n")
+                    self.log("log_dusklight_started", exe=dusk_exe)
 
                 self.after(0, on_done)
             except Exception as exc:
@@ -1057,89 +1235,52 @@ class Dusk2MoonStudio(tk.Tk):
     def on_edit(self):
         self.workspace_text.insert("end", "\n[INFO] Bearbeiten-Modus aktiv.\n")
 
-    def on_settings(self, first_setup=False):
-        win = tk.Toplevel(self)
-        win.title("Ersteinrichtung – Pfade festlegen" if first_setup else "Einstellungen – Tool- & Ordnerpfade")
-        win.geometry("760x380")
-        win.configure(bg=self.colors["bg_panel"])
-        win.transient(self)
-        win.grab_set()
 
-        if first_setup:
-            tk.Label(
-                win,
-                text="Keine config.json gefunden. Bitte lege deine lokalen Ordner- und Programm-Pfade fest:",
-                bg=self.colors["bg_panel"], fg=self.colors["text"],
-                font=("Segoe UI", 9, "bold"), anchor="w"
-            ).grid(row=0, column=0, columnspan=3, padx=12, pady=(12, 8), sticky="w")
+    def _change_language(self, lang_code):
+        self.paths["Language"] = lang_code
+        self.tp_db = load_tp_database(lang_code)
+        self.ui_strings = load_ui_strings(lang_code)
+        self.save_config()
 
-        folder_keys = {"Original", "Import", "Mod"}
-        entries = {}
+        if hasattr(self, "lang_mb"):
+            self.lang_mb.configure(text=f"🌐 {lang_code.upper()} ▾")
 
-        def browse_path(key, entry_widget):
-            if key in folder_keys:
-                chosen = filedialog.askdirectory(title=f"Ordner für {key} wählen")
-            else:
-                chosen = filedialog.askopenfilename(
-                    title=f"Programm für {key} wählen",
-                    filetypes=[("Ausführbare Dateien", "*.exe"), ("Alle Dateien", "*.*")]
-                )
-            if chosen:
-                entry_widget.delete(0, "end")
-                entry_widget.insert(0, os.path.normpath(chosen))
+        self._apply_ui_language()
+        self._on_tree_select(None)
+        self.log("log_lang_changed", lang=lang_code.upper())
 
-        path_keys = ["Original", "Import", "Mod", "Blender", "Dusklight", "SoundTool"]
-        start_row = 1 if first_setup else 0
-        for idx, key in enumerate(path_keys):
-            r = start_row + idx
-            tk.Label(
-                win, text=key, width=14, anchor="w",
-                bg=self.colors["bg_panel"], fg=self.colors["text"], font=("Segoe UI", 9)
-            ).grid(row=r, column=0, padx=12, pady=6)
-            ent = tk.Entry(
-                win, width=60,
-                bg=self.colors["bg_elevated"], fg=self.colors["text"],
-                insertbackground="#FFFFFF", relief="flat", font=("Segoe UI", 9)
-            )
-            ent.insert(0, self.paths.get(key, ""))
-            ent.grid(row=r, column=1, padx=4, pady=6, ipady=3)
-            self._make_flat_button(
-                win, "Durchsuchen...",
-                command=lambda k=key, e=ent: browse_path(k, e)
-            ).grid(row=r, column=2, padx=10, pady=6)
-            entries[key] = ent
-
-        target_row = start_row + len(path_keys)
-        tk.Label(
-            win, text="Mod-Zielordner", width=14, anchor="w",
-            bg=self.colors["bg_panel"], fg=self.colors["text"], font=("Segoe UI", 9)
-        ).grid(row=target_row, column=0, padx=12, pady=6)
-
-        target_labels = {
-            "local": "Lokal neben dusklight.exe (./mods)",
-            "appdata": "Global (%APPDATA%\\TwilitRealm\\Dusklight\\mods)"
-        }
-        reverse_labels = {v: k for k, v in target_labels.items()}
-        current_label = target_labels.get(self.paths.get("ModTarget", "local"), target_labels["local"])
-        target_var = tk.StringVar(value=current_label)
-        target_combo = ttk.Combobox(
-            win, textvariable=target_var,
-            values=list(target_labels.values()), state="readonly", width=57
-        )
-        target_combo.grid(row=target_row, column=1, padx=4, pady=6, sticky="w")
-
-        def save():
-            for k, e in entries.items():
-                self.paths[k] = e.get().strip()
-            self.paths["ModTarget"] = reverse_labels.get(target_var.get(), "local")
-            self.save_config()
-            self.switch_tree_tab(self.active_tab.get())
-            self.workspace_text.insert("end", f"\n[INFO] Einstellungen gespeichert in: {self.config_file}\n")
-            win.destroy()
-
-        self._make_flat_button(
-            win, "Speichern", command=save, primary=True
-        ).grid(row=target_row + 1, column=1, sticky="e", pady=14)
+    def _apply_ui_language(self):
+        if hasattr(self, "new_mb"):
+            self.new_mb.configure(text=self.t("menu_new", "Neu ▾"))
+        if hasattr(self, "new_menu"):
+            self.new_menu.entryconfigure(0, label=self.t("new_template"))
+            self.new_menu.entryconfigure(1, label=self.t("new_overlay"))
+        if hasattr(self, "top_menu_btns"):
+            for key, btn in self.top_menu_btns.items():
+                btn.configure(text=self.t(key))
+        if hasattr(self, "btn_dusklight"):
+            self.btn_dusklight.configure(text=self.t("btn_test_dusklight"))
+        if hasattr(self, "btn_blender"):
+            self.btn_blender.configure(text=self.t("btn_load_blender"))
+        if hasattr(self, "btn_sound"):
+            self.btn_sound.configure(text=self.t("btn_open_sound"))
+        if hasattr(self, "help_btn"):
+            self.help_btn.configure(text=self.t("menu_help"))
+        if hasattr(self, "ws_tab_buttons"):
+            self.ws_tab_buttons["console"].configure(text=self.t("tab_console"))
+            self.ws_tab_buttons["editor"].configure(text=self.t("tab_editor"))
+        if hasattr(self, "btn_editor_format"):
+            self.btn_editor_format.configure(text=self.t("btn_format_json"))
+        if hasattr(self, "btn_editor_save"):
+            self.btn_editor_save.configure(text=self.t("btn_save"))
+        if hasattr(self, "tree_menu"):
+            self.tree_menu.entryconfigure(0, label=self.t("ctx_open_explorer"))
+            self.tree_menu.entryconfigure(1, label=self.t("ctx_copy_overlay"))
+            self.tree_menu.entryconfigure(3, label=self.t("ctx_delete"))
+        if hasattr(self, "info_label") and not self.get_selected_path():
+            self.info_label.configure(text=self.t("status_ready"))
+        self._update_status_bar()
+            
     def _get_blender_python_exe(self):
         blender_exe = self.paths.get("Blender", "").strip()
         if not blender_exe or not os.path.exists(blender_exe):
@@ -1173,7 +1314,7 @@ class Dusk2MoonStudio(tk.Tk):
                 reverse=True
             )
             if versions:
-                ver_folder = versions[0]
+                ver_folder = next(iter(versions))
 
         if not ver_folder:
             return ""
@@ -1195,7 +1336,7 @@ class Dusk2MoonStudio(tk.Tk):
                 pass
 
         win = tk.Toplevel(self)
-        win.title("Blender Addon-Setup & Tool-Downloads")
+        win.title(self.t("setup_title"))
         win.geometry("760x390")
         win.configure(bg=self.colors["bg_panel"])
         win.transient(self)
@@ -1203,7 +1344,7 @@ class Dusk2MoonStudio(tk.Tk):
 
         tk.Label(
             win,
-            text="1. Blender-Addon Tool-Pfade (werden direkt in Blenders Addon-Config gespeichert)",
+            text=self.t("setup_sec1"),
             bg=self.colors["bg_panel"], fg=self.colors["text"],
             font=("Segoe UI", 9, "bold"), anchor="w"
         ).grid(row=0, column=0, columnspan=3, padx=14, pady=(12, 8), sticky="w")
@@ -1236,7 +1377,7 @@ class Dusk2MoonStudio(tk.Tk):
             ent.insert(0, addon_cfg.get(key, ""))
             ent.grid(row=idx, column=1, padx=4, pady=6, ipady=3)
             self._make_flat_button(
-                win, "Durchsuchen...",
+                win, self.t("btn_browse"),
                 command=lambda k=label_txt, e=ent: browse_exe(k, e)
             ).grid(row=idx, column=2, padx=10, pady=6)
             entries[key] = ent
@@ -1271,7 +1412,7 @@ class Dusk2MoonStudio(tk.Tk):
         )
         tk.Label(
             win,
-            text="2. Abhängigkeiten & Externe Tools einrichten",
+            text=self.t("setup_sec2"),
             bg=self.colors["bg_panel"], fg=self.colors["text"],
             font=("Segoe UI", 9, "bold"), anchor="w"
         ).grid(row=5, column=0, columnspan=3, padx=14, pady=(8, 8), sticky="w")
@@ -1307,8 +1448,9 @@ class Dusk2MoonStudio(tk.Tk):
             threading.Thread(target=worker, daemon=True).start()
 
         self._make_flat_button(
-            btn_bar, "⬇ gclib in Blender installieren", install_gclib_in_blender, primary=True
+            btn_bar, self.t("btn_install_gclib"), install_gclib_in_blender, primary=True
         ).pack(side="left", padx=(0, 8))
+
 
         self._make_flat_button(
             btn_bar, "🌐 Wiimm's SZS Tools (wszst)",
@@ -1336,409 +1478,120 @@ class Dusk2MoonStudio(tk.Tk):
         self.switch_workspace_tab("console")
         
     def on_help(self):
-        messagebox.showinfo(
-            "Hilfe – Dusk2Moon Studio",
-            "Dusk2Moon Modding Studio\n\n"
-            "1. Links zwischen Original, Import und Mod wechseln.\n"
-            "2. Über 'Neu ▾' neue Mod-Templates oder Overlay-Mods anlegen.\n"
-            "3. Mit '▶ Mod in Dusklight testen' den Mod packen und starten."
-        )
-
-
-
-
-    def populate_tree(self, root_path):
-        self.tree.delete(*self.tree.get_children())
-        if not root_path or not os.path.exists(root_path):
-            self.tree.insert("", "end", text=f"[Pfad nicht gefunden: {root_path}]")
-            return
-        root_node = self.tree.insert("", "end", text=os.path.basename(root_path) or root_path, open=True, values=[root_path])
-        self._insert_children(root_node, root_path)
-
-    def _insert_children(self, parent, path):
-        try:
-            items = sorted(os.listdir(path), key=lambda s: (not os.path.isdir(os.path.join(path, s)), s.lower()))
-            for name in items:
-                full = os.path.join(path, name)
-                node = self.tree.insert(parent, "end", text=name, values=[full])
-                if os.path.isdir(full):
-                    self.tree.insert(node, "end", text="...")
-        except PermissionError:
-            pass
-
-    def _on_tree_expand(self, _event):
-        node = self.tree.focus()
-        vals = self.tree.item(node, "values")
-        if not vals:
-            return
-        children = self.tree.get_children(node)
-        if len(children) == 1 and self.tree.item(children[0], "text") == "...":
-            self.tree.delete(children[0])
-            self._insert_children(node, vals[0])
-
-
-
-    def get_selected_path(self):
-        node = self.tree.focus()
-        vals = self.tree.item(node, "values")
-        return vals[0] if vals else ""
-
-    def _get_dusklight_mods_dir(self):
-        target_mode = self.paths.get("ModTarget", "local")
-
-        if target_mode == "appdata":
-            appdata = os.environ.get("APPDATA", "")
-            if appdata:
-                std_mods = os.path.join(appdata, "TwilitRealm", "Dusklight", "mods")
-                os.makedirs(std_mods, exist_ok=True)
-                return std_mods
-            return ""
-
-        # Standard ("local"): mods-Ordner direkt neben dusklight.exe
-        dusk_exe = self.paths.get("Dusklight", "").strip()
-        if not dusk_exe:
-            return ""
-        base_dir = dusk_exe if os.path.isdir(dusk_exe) else os.path.dirname(dusk_exe)
-        if os.path.exists(base_dir):
-            local_mods = os.path.join(base_dir, "mods")
-            os.makedirs(local_mods, exist_ok=True)
-            return local_mods
-        return ""
-
-
-
-    def launch_dusklight(self):
-        mod_dir = self.paths.get("Mod", "").strip()
-        dusk_exe = self.paths.get("Dusklight", "").strip()
-
-        if not mod_dir or not os.path.exists(mod_dir):
-            messagebox.showwarning("Mod-Ordner fehlt", "Bitte wähle zuerst unter 'Einstellungen' oder 'Neu ▾' einen gültigen Mod-Ordner.")
-            return
-
-        # Sicherheitsprüfung: Verhindert, dass versehentlich ein riesiger Sammelordner gepackt wird
-        has_manifest = os.path.exists(os.path.join(mod_dir, "mod.json")) or os.path.exists(os.path.join(mod_dir, "mod.json.in"))
-        has_overlay = os.path.exists(os.path.join(mod_dir, "overlay"))
-        if not has_manifest and not has_overlay:
-            messagebox.showwarning(
-                "Kein gültiger Mod-Projektordner",
-                f"Im gewählten Mod-Ordner wurden weder 'mod.json' noch ein 'overlay'-Ordner gefunden:\n{mod_dir}\n\n"
-                "Bitte wähle unter 'Einstellungen' direkt deinen einzelnen Mod-Projektordner aus (nicht den allgemeinen 'mods'-Sammelordner)."
-            )
-            return
-
-        if not dusk_exe or not os.path.exists(dusk_exe):
-            messagebox.showwarning("Dusklight fehlt", f"Dusklight nicht gefunden unter:\n{dusk_exe}")
-            return
-
-        target_mods_dir = self._get_dusklight_mods_dir()
-        if not target_mods_dir:
-            messagebox.showerror("Zielordner fehlt", "Konnte den Dusklight-Mods-Ordner nicht ermitteln.")
-            return
-
-        pkg_name = os.path.basename(os.path.normpath(mod_dir))
-        mod_json_path = os.path.join(mod_dir, "mod.json")
-        if os.path.exists(mod_json_path):
-            try:
-                with open(mod_json_path, "r", encoding="utf-8") as jf:
-                    meta = json.load(jf)
-                raw_name = meta.get("name", "").strip()
-                if raw_name:
-                    pkg_name = "".join(c if (c.isalnum() or c in "_-") else "_" for c in raw_name)
-            except Exception:
-                pass
-
-        dusk_out_path = os.path.join(target_mods_dir, f"{pkg_name}.dusk")
-        self.workspace_text.insert("end", f"\n[PACK] Packe '{pkg_name}' im Hintergrund...\n")
-
-        def worker():
-            try:
-                exclude_dirs = {".git", ".github", "build", "cmake", "dusklight", "__pycache__"}
-                exclude_exts = {".blend", ".blend1", ".fbx", ".dae", ".tmp", ".dusk", ".iso", ".wbfs"}
-                file_count = 0
-
-                with zipfile.ZipFile(dusk_out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                    for root, dirs, files in os.walk(mod_dir):
-                        dirs[:] = [d for d in dirs if d not in exclude_dirs]
-                        for fn in files:
-                            _, ext = os.path.splitext(fn)
-                            if ext.lower() in exclude_exts:
-                                continue
-                            full_path = os.path.join(root, fn)
-                            if os.path.abspath(full_path) == os.path.abspath(dusk_out_path):
-                                continue
-                            rel_path = os.path.relpath(full_path, mod_dir).replace("\\", "/")
-                            zf.write(full_path, rel_path)
-                            file_count += 1
-
-                def on_done():
-                    self.workspace_text.insert(
-                        "end",
-                        f"[OK] {file_count} Datei(en) gepackt nach:\n     {dusk_out_path}\n"
-                    )
-                    if os.path.isdir(dusk_exe):
-                        messagebox.showwarning(
-                            "Falscher Pfad",
-                            f"Unter 'Dusklight' ist ein Ordner statt einer .exe eingetragen:\n{dusk_exe}\n\n"
-                            "Bitte wähle unter 'Einstellungen' direkt die dusklight.exe aus."
-                        )
-                        return
-                    os.startfile(dusk_exe)
-                    self.workspace_text.insert("end", "[START] Dusklight gestartet!\n")
-
-                self.after(0, on_done)
-            except Exception as exc:
-                err_msg = str(exc)
-                self.after(0, lambda msg=err_msg: messagebox.showerror("Fehler beim Packen / Starten", f"Vorgang fehlgeschlagen:\n{msg}"))
-
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def launch_sound_tool(self):
-        sel = self.get_selected_path()
-        self.workspace_text.insert("end", f"\n[INFO] Sound-Tool Aufruf für: {sel}\n")
-
-    def _find_git_exe(self):
-        git_exe = shutil.which("git")
-        if git_exe:
-            return git_exe
-        candidates = [
-            r"C:\Program Files\Git\cmd\git.exe",
-            r"C:\Program Files (x86)\Git\cmd\git.exe",
-        ]
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        if local_app:
-            gh_desktop = os.path.join(local_app, "GitHubDesktop")
-            if os.path.exists(gh_desktop):
-                for entry in os.listdir(gh_desktop):
-                    if entry.startswith("app-"):
-                        candidates.append(os.path.join(gh_desktop, entry, "resources", "app", "git", "cmd", "git.exe"))
-        for c in candidates:
-            if os.path.exists(c):
-                return c
-        return None
-
-    def on_download_mod_template(self):
-        target_base = filedialog.askdirectory(title="Zielordner für das Dusklight Mod-Template wählen")
-        if not target_base:
-            return
-        target_base = os.path.normpath(target_base)
-
-        mod_name = simpledialog.askstring("Projektname", "Name des neuen Mod-Ordners:", initialvalue="my_dusklight_mod")
-        if not mod_name:
-            return
-
-        dest_dir = os.path.join(target_base, mod_name.strip())
-        if os.path.exists(dest_dir):
-            messagebox.showwarning("Ordner existiert", f"Der Ordner existiert bereits:\n{dest_dir}")
-            return
-
-        repo_url = "https://github.com"
-        zip_url = "https://github.com"
-        tmp_zip = os.path.join(target_base, "_dusklight_template_tmp.zip")
-        tmp_extract = os.path.join(target_base, "_dusklight_template_extract")
-
-        try:
-            self.workspace_text.insert("end", f"\n[DOWNLOAD] Lade mod-template nach {dest_dir} ...\n")
-            self.update_idletasks()
-
-            # Weg 1: Über Git (System-PATH, Program Files oder GitHub Desktop)
-            git_exe = self._find_git_exe()
-            if git_exe:
-                res = subprocess.run(
-                    [git_exe, "clone", "--depth", "1", repo_url, dest_dir],
-                    capture_output=True, text=True
-                )
-                if res.returncode == 0 and os.path.exists(dest_dir):
-                    git_dir = os.path.join(dest_dir, ".git")
-                    if os.path.exists(git_dir):
-                        shutil.rmtree(git_dir, ignore_errors=True)
-                    self.paths["Mod"] = dest_dir
-                    self.save_config()
-                    self.switch_tree_tab("Mod")
-                    self.workspace_text.insert("end", f"[OK] Dusklight Mod-Template per Git geladen:\n{dest_dir}\n")
-                    return
-
-            # Weg 2: Vollständiges Dusklight-Mod-Template direkt lokal generieren
-            os.makedirs(os.path.join(dest_dir, "src"), exist_ok=True)
-            os.makedirs(os.path.join(dest_dir, "overlay", "res", "Stage"), exist_ok=True)
-            os.makedirs(os.path.join(dest_dir, "res"), exist_ok=True)
-            os.makedirs(os.path.join(dest_dir, "textures"), exist_ok=True)
-            os.makedirs(os.path.join(dest_dir, "tools"), exist_ok=True)
-
-            clean_id = "".join(c if c.isalnum() or c == "_" else "_" for c in mod_name.strip().lower())
-            with open(os.path.join(dest_dir, "mod.json.in"), "w", encoding="utf-8") as f:
-                json.dump({
-                    "id": f"com.example.{clean_id}",
-                    "name": mod_name.strip(),
-                    "version": "1.0.0",
-                    "author": "Dusk2Moon User",
-                    "description": "Dusklight Mod erstellt mit Dusk2Moon Studio."
-                }, f, indent=4, ensure_ascii=False)
-
-            with open(os.path.join(dest_dir, "CMakeLists.txt"), "w", encoding="utf-8") as f:
-                f.write(
-                    f"cmake_minimum_required(VERSION 3.20)\n"
-                    f"project({clean_id})\n\n"
-                    f"set(DUSKLIGHT_VERSION \"main\" CACHE STRING \"Dusklight version\")\n"
-                    f"# Passe DUSKLIGHT_DIR an oder nutze FetchContent aus dem offiziellen mod-template\n"
-                    f"# add_mod({clean_id} src/mod.cpp)\n"
-                )
-
-            with open(os.path.join(dest_dir, "src", "mod.cpp"), "w", encoding="utf-8") as f:
-                f.write(
-                    "#include <dusk/mod.hpp>\n\n"
-                    "extern \"C\" void mod_init() {\n"
-                    "    // Dein Mod-Code hier\n"
-                    "}\n"
-                )
-
-            self.paths["Mod"] = dest_dir
-            self.save_config()
-            self.switch_tree_tab("Mod")
-            self.workspace_text.insert("end", f"[OK] Dusklight Mod-Template lokal erstellt unter:\n{dest_dir}\n")
-
-        except Exception as exc:
-            messagebox.showerror("Download fehlgeschlagen", f"Template konnte nicht geladen werden:\n{exc}")
-        finally:
-            if os.path.exists(tmp_zip):
-                os.remove(tmp_zip)
-            if os.path.exists(tmp_extract):
-                shutil.rmtree(tmp_extract, ignore_errors=True)
-
-    def on_create_overlay_mod(self):
-        target_base = filedialog.askdirectory(title="Zielordner für neuen Overlay-Mod wählen")
-        if not target_base:
-            return
-
-        mod_name = simpledialog.askstring("Mod-Name", "Name des Overlay-Mods:", initialvalue="MyOverlayMod")
-        if not mod_name:
-            return
-
-        clean_folder = "".join(c if (c.isalnum() or c in "_-") else "_" for c in mod_name.strip())
-        mod_dir = os.path.join(target_base, clean_folder)
-        if os.path.exists(mod_dir):
-            messagebox.showwarning("Ordner existiert", f"Der Ordner existiert bereits:\n{mod_dir}")
-            return
-
-        try:
-            # Standard-Ordnerstruktur für Dusklight Asset-/Overlay-Mods anlegen
-            os.makedirs(os.path.join(mod_dir, "overlay", "res", "Stage"), exist_ok=True)
-            os.makedirs(os.path.join(mod_dir, "res"), exist_ok=True)
-
-            mod_manifest = {
-                "id": f"com.user.{clean_folder.lower()}",
-                "name": mod_name.strip(),
-                "version": "1.0.0",
-                "author": "Dusk2Moon User",
-                "description": "Overlay-Mod erstellt mit Dusk2Moon Studio."
-            }
-            with open(os.path.join(mod_dir, "mod.json"), "w", encoding="utf-8") as jf:
-                json.dump(mod_manifest, jf, indent=4, ensure_ascii=False)
-
-            self.paths["Mod"] = mod_dir
-            self.save_config()
-            self.switch_tree_tab("Mod")
-            self.workspace_text.insert(
-                "end",
-                f"\n[OK] Overlay-Mod erstellt unter: {mod_dir}\n"
-                f"     Struktur: overlay/res/Stage/, res/ und mod.json\n"
-            )
-        except Exception as exc:
-            messagebox.showerror("Fehler", f"Overlay-Mod konnte nicht erstellt werden:\n{exc}")
-
-    def on_edit(self):
-        self.workspace_text.insert("end", "\n[INFO] Bearbeiten-Modus aktiv.\n")
+        messagebox.showinfo(self.t("help_title"), self.t("help_body"))
 
     def on_settings(self, first_setup=False):
         win = tk.Toplevel(self)
-        win.title("Ersteinrichtung – Pfade festlegen" if first_setup else "Einstellungen – Tool- & Ordnerpfade")
-        win.geometry("740x360")
+        win.title(self.t("settings_first_setup") if first_setup else self.t("settings_title"))
+        win.geometry("760x450" if first_setup else "760x420")
+        win.configure(bg=self.colors["bg_panel"])
         win.transient(self)
         win.grab_set()
 
+        start_row = 0
         if first_setup:
             tk.Label(
                 win,
-                text="Keine config.json gefunden. Bitte lege deine lokalen Ordner- und Programm-Pfade fest:",
-                fg="#1E1E1E", font=("Segoe UI", 9, "bold"), anchor="w"
-            ).grid(row=0, column=0, columnspan=3, padx=10, pady=(10, 6), sticky="w")
+                text=self.t("settings_first_hint"),
+                bg=self.colors["bg_panel"], fg=self.colors["warning"],
+                font=("Segoe UI", 9, "bold"), anchor="w"
+            ).grid(row=0, column=0, columnspan=3, padx=12, pady=(12, 6), sticky="w")
+            start_row = 1
 
-        folder_keys = {"Original", "Import", "Mod"}
         entries = {}
 
-        def browse_path(key, entry_widget):
-            if key in folder_keys:
-                chosen = filedialog.askdirectory(title=f"Ordner für {key} wählen")
+        def browse(k, ent_widget):
+            if k in ("Original", "Import", "Mod"):
+                chosen = filedialog.askdirectory(title=f"{k} auswählen")
             else:
                 chosen = filedialog.askopenfilename(
-                    title=f"Programm für {key} wählen",
+                    title=f"{k} auswählen",
                     filetypes=[("Ausführbare Dateien", "*.exe"), ("Alle Dateien", "*.*")]
                 )
             if chosen:
-                entry_widget.delete(0, "end")
-                entry_widget.insert(0, os.path.normpath(chosen))
+                ent_widget.delete(0, "end")
+                ent_widget.insert(0, os.path.normpath(chosen))
 
-        path_keys = ["Original", "Import", "Mod", "Blender", "Dusklight", "SoundTool"]
-        start_row = 1 if first_setup else 0
-        for idx, key in enumerate(path_keys):
-            r = start_row + idx
-            tk.Label(win, text=key, width=14, anchor="w").grid(row=r, column=0, padx=10, pady=6)
-            ent = tk.Entry(win, width=62)
+        path_keys = ["Original", "Import", "Mod", "Dusklight", "Blender", "SoundTool"]
+        for idx, key in enumerate(path_keys, start=start_row):
+            tk.Label(
+                win, text=key, width=14, anchor="w",
+                bg=self.colors["bg_panel"], fg=self.colors["text"], font=("Segoe UI", 9)
+            ).grid(row=idx, column=0, padx=12, pady=6)
+
+            ent = tk.Entry(
+                win, width=60,
+                bg=self.colors["bg_elevated"], fg=self.colors["text"],
+                insertbackground="#FFFFFF", relief="flat", font=("Segoe UI", 9)
+            )
             ent.insert(0, self.paths.get(key, ""))
-            ent.grid(row=r, column=1, padx=4, pady=6)
-            tk.Button(
-                win, text="Durchsuchen...",
-                command=lambda k=key, e=ent: browse_path(k, e),
-                padx=8
-            ).grid(row=r, column=2, padx=8, pady=6)
+            ent.grid(row=idx, column=1, padx=4, pady=6, ipady=3)
+
+            self._make_flat_button(
+                win, self.t("btn_browse"),
+                command=lambda k=key, e=ent: browse(k, e)
+            ).grid(row=idx, column=2, padx=10, pady=6)
             entries[key] = ent
 
-        # Auswahl für Ziel-Mods-Ordner
+        # Mod-Zielordner (Lokal vs. %APPDATA%)
         target_row = start_row + len(path_keys)
-        tk.Label(win, text="Mod-Zielordner", width=14, anchor="w").grid(row=target_row, column=0, padx=10, pady=6)
+        tk.Label(
+            win, text=self.t("lbl_mod_target"), width=14, anchor="w",
+            bg=self.colors["bg_panel"], fg=self.colors["text"], font=("Segoe UI", 9)
+        ).grid(row=target_row, column=0, padx=12, pady=6)
+
         target_labels = {
-            "local": "Lokal neben dusklight.exe (./mods)",
-            "appdata": "Global (%APPDATA%\\TwilitRealm\\Dusklight\\mods)"
+            "local": self.t("target_local"),
+            "appdata": self.t("target_appdata")
         }
         reverse_labels = {v: k for k, v in target_labels.items()}
         current_label = target_labels.get(self.paths.get("ModTarget", "local"), target_labels["local"])
         target_var = tk.StringVar(value=current_label)
         target_combo = ttk.Combobox(
             win, textvariable=target_var,
-            values=list(target_labels.values()), state="readonly", width=59
+            values=list(target_labels.values()), state="readonly", width=57
         )
         target_combo.grid(row=target_row, column=1, padx=4, pady=6, sticky="w")
+
+        # Sprachauswahl (erkennt automatisch alle Ordner in studio/locales/)
+        lang_row = target_row + 1
+        tk.Label(
+            win, text=self.t("lbl_language"), width=14, anchor="w",
+            bg=self.colors["bg_panel"], fg=self.colors["text"], font=("Segoe UI", 9)
+        ).grid(row=lang_row, column=0, padx=12, pady=6)
+
+        avail_langs = get_available_languages()
+        current_lang = self.paths.get("Language", "de")
+        if current_lang not in avail_langs:
+            current_lang = next(iter(avail_langs))
+        lang_var = tk.StringVar(value=current_lang)
+        lang_combo = ttk.Combobox(
+            win, textvariable=lang_var,
+            values=avail_langs, state="readonly", width=18
+        )
+        lang_combo.grid(row=lang_row, column=1, padx=4, pady=6, sticky="w")
 
         def save():
             for k, e in entries.items():
                 self.paths[k] = e.get().strip()
             self.paths["ModTarget"] = reverse_labels.get(target_var.get(), "local")
+            new_lang = lang_var.get().strip() or "de"
+            self.paths["Language"] = new_lang
+            self.tp_db = load_tp_database(new_lang)
+            self.ui_strings = load_ui_strings(new_lang)
             self.save_config()
+
+            if hasattr(self, "lang_mb"):
+                self.lang_mb.configure(text=f"🌐 {new_lang.upper()} ▾")
+            self._apply_ui_language()
             self.switch_tree_tab(self.active_tab.get())
-            self.workspace_text.insert("end", f"\n[INFO] Einstellungen gespeichert in: {self.config_file}\n")
+            self._update_status_bar()
+            self.log("log_settings_saved", lang=new_lang.upper())
             win.destroy()
 
-        tk.Button(
-            win, text="Speichern", command=save,
-            bg="#6C5CE7", fg="white", font=("Segoe UI", 9, "bold"), padx=18, pady=4
-        ).grid(row=target_row + 1, column=1, sticky="e", pady=12)
-
-
-    def on_debugging(self):
-        log_dir = os.path.join(os.path.dirname(self.paths["Dusklight"]), "logs")
-        if os.path.exists(log_dir):
-            logs = sorted([os.path.join(log_dir, f) for f in os.listdir(log_dir) if f.endswith(".log")], key=os.path.getmtime)
-            if logs:
-                with open(logs[-1], "r", encoding="utf-8", errors="replace") as lf:
-                    content = lf.read()
-                self.workspace_text.delete("1.0", "end")
-                self.workspace_text.insert("end", f"=== Letztes Dusklight-Log: {logs[-1]} ===\n\n{content}")
-                return
-        self.workspace_text.insert("end", "\n[DEBUG] Kein Dusklight-Log-Ordner gefunden.\n")
-
-    def on_help(self):
-        messagebox.showinfo("Hilfedatei", "Dusk2Moon Modding Studio\n\n1. Links zwischen Original, Import und Mod wechseln.\n2. Datei auswählen und direkt in Blender, Dusklight oder dem Sound-Tool öffnen.")
-
+        self._make_flat_button(
+            win, self.t("btn_save_simple"), command=save, primary=True
+        ).grid(row=lang_row + 1, column=1, sticky="e", pady=14)
 
 if __name__ == "__main__":
     app = Dusk2MoonStudio()

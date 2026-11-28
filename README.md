@@ -1,61 +1,79 @@
-**Dusk2Moon Studio & Blender RoomSuite**
+# 🌙 Dusk2Moon Studio & Blender RoomSuite
 
-Eine integrierte Modding-Umgebung und Blender-Pipeline für **The Legend of Zelda: Twilight Princess** (GameCube), optimiert für das Testen mit **Dusklight**.
+[🇩🇪 Deutsch](#-deutsch) | [🇬🇧 English](#-english)
 
-### Funktionen
+---
 
-**1. Dusk2Moon Studio (`studio/Dusk2Moon_Studio.py`)**
-* **3-Spalten-Projekt-Explorer:** Schneller Wechsel zwischen den Verzeichnissen **Original**, **Import** und **Mod** in einer Windows-Explorer-ähnlichen Baumansicht.
-* **Direkt-Launcher:** Startet **Blender**, **Dusklight** oder verknüpfte **Sound-Tools** direkt aus der Oberfläche.
-* **Log-Debugger:** Liest das aktuellste Dusklight-Log per Klick unter *Debugging* aus und zeigt Absturz- oder Lade-Meldungen direkt im Workspace an.
-* **Konfigurierbare Pfade:** Alle Tool- und Projektpfade lassen sich über *Einstellungen* anpassen.
+## 🇩🇪 Deutsch
 
-**2. Blender RoomSuite (`blender_addon/Dusk2Moon_RoomSuite.py`)**
-* **Raum- & Archiv-Import:** Entpackt `.arc`-Raumarchive und lädt 3D-Geometrie (`model.bmd`), Kollisionen (`room.kcl`) sowie Szenen-Daten (`room.dzr`) nach Blender.
-* **Szenenwechsel-Editor (`SCLS`):** Bearbeitet Tür- und Raumübergänge (Ziel-Stage, Ziel-Raum, Spawn-ID, Fade-Typ) direkt im Blender-UI.
-* **Actor- & Spawnpunkt-Verwaltung:** Ermöglicht das Bearbeiten und Platzieren von `ACTR`- und `OBJA`-Objekten unter Beibehaltung der originalen `PLYR`-Spawnpunkte.
-* **GameCube-RARC-Export:** Erstellt über `gclib` und `wszst` originalgetreue, Yaz0-komprimierte `.arc`-Archive für das Mod-Overlay.
+**Dusk2Moon Studio** ist eine komplette Modding-Suite für **Dusklight** (*The Legend of Zelda: Twilight Princess* PC-Port), bestehend aus einer Python-Desktop-App und einem **Blender-Addon (`Dusk2Moon_RoomSuite.py`)** für den direkten Raum-, Kollisions- und Actor-Workflow.
 
-### Voraussetzungen & Tools
+### ✨ Funktionen
 
-* **Python 3.11+** (inkl. `tkinter`)
-* **Blender 5.3**
-* **[gclib](https://github.com)** (in Blenders Python-Umgebung installiert für GameCube-RARC-Archive)
-* **Wiimm's SZS Tools (`wszst.exe`)** für Yaz0-Komprimierung / -Dekomprimierung
-* **SuperBMD** & **KCL-Tools** für Modell- und Kollisions-Konvertierung
-* **Dusklight** zum Ausführen und Debuggen der Mods
+* **Dusk2Moon Studio (`studio/Dusk2Moon_Studio.py`)**
+  * **3-Tab Datei-Explorer:** Schneller Wechsel zwischen **Original** (entpackte Spieldateien), **Import** (eigene 3D-Assets) und **Mod** (aktives Mod-Projekt) – inklusive Live-Suche nach Dateien & Ordnern.
+  * **Stage- & Raum-Datenbank:** Erkennt beim Anklicken automatisch Stage-Codes (`R_SP01`, `F_SP103`, `D_MN05`, …) und Raum-Dateien (`R04_00.arc`, `stg_00.arc`) über mehrsprachige JSON-Datenbanken (`studio/locales/<lang>/tp_database.json`).
+  * **Integrierter JSON / TXT Editor:** Bearbeite `mod.json`, C++-Quellcode oder Sprachdateien direkt im Studio mit Syntax-Prüfung, Formatierung und `Strg+S`.
+  * **1-Klick Build & Launch:** Packt deinen Mod automatisch als `.dusk`-Archiv in den Dusklight-Mod-Ordner und startet das Spiel direkt.
+  * **Mehrsprachige Oberfläche:** Live-Sprachwechsel zwischen Deutsch (`de`) und Englisch (`en`) über `studio/locales/<lang>/ui.json`.
 
-### Installation & Schnellstart
+* **Blender Addon (`blender_addon/Dusk2Moon_RoomSuite.py`)**
+  * **Raum-Import:** Lädt gepackte `.arc`-Archive (Yaz0/RARC) sowie ungepackte Raum-Ordner (`bmdr/`, `dzr/`, `kcl/`) direkt aus dem Studio oder manuell in Blender.
+  * **Visuelles Editing:** Bearbeite 3D-Geometrie (`Visual_Mesh`), Kollisionsflächen (`Collision_Mesh`), DZR-Actors und SCLS-Raumübergänge im 1:1-Originalmaßstab.
+  * **Direkter Mod-Overlay-Export:** Exportiert bearbeitete Räume wahlweise als gepackte `YAZ0.RARC`-`.arc` oder ungepackt direkt in `<Mod>/overlay/res/Stage/<Stage>/`.
 
-1. **Repository klonen:**
-   ```bash
-   git clone https://github.com
-   cd Dusk2Moon-Studio
-   ```
-
-2. **`gclib` in Blenders Python installieren:**
-   ```cmd
-   "PFAD\ZU\BLENDER\python\bin\python.exe" -m pip install "gclib @ git+https://github.com.git"
-   ```
-
-3. **Studio starten:**
-   ```cmd
-   python studio/Dusk2Moon_Studio.py
-   ```
-   Passe anschließend unter **Einstellungen** deine lokalen Pfade für *Original*, *Import*, *Mod*, *Blender* und *Dusklight* an.
-
-### Projektstruktur
+### 📁 Projektstruktur
 
 ```text
 Dusk2Moon-Studio/
+├── Start_Studio.bat                  # Startskript für Windows
 ├── studio/
-│   └── Dusk2Moon_Studio.py        # Desktop-Launcher, Explorer & Log-Viewer
-├── blender_addon/
-│   └── Dusk2Moon_RoomSuite.py     # Blender-Suite für BMD, KCL, DZR, SCLS & RARC-Export
-├── .gitignore
-└── README.md
+│   ├── Dusk2Moon_Studio.py           # Hauptanwendung (Tkinter GUI)
+│   └── locales/
+│       ├── de/
+│       │   ├── ui.json               # Deutsche UI-Texte
+│       │   └── tp_database.json      # Deutsche Stage- & Raum-Datenbank
+│       └── en/
+│           ├── ui.json               # Englische UI-Texte
+│           └── tp_database.json      # Englische Stage- & Raum-Datenbank
+└── blender_addon/
+    └── Dusk2Moon_RoomSuite.py        # Blender RoomSuite Addon
 ```
 
-### Rechtlicher Hinweis
+### ⚙️ Voraussetzungen & Einrichtung
 
-Dieses Repository enthält ausschließlich selbst entwickelten Werkzeug- und Skript-Code. Es werden keinerlei urheberrechtlich geschützte Spieldateien, Assets oder ISOs bereitgestellt.
+1. **Python 3.10+** (inklusive `tkinter`).
+2. **Blender 4.2+ / 5.x** mit installiertem **`gclib`** (kann direkt im Studio unter *Addon-Setup* installiert werden).
+3. **Externe Modding-Tools:**
+   * **Wiimms SZS Tools (`wszst.exe`)** – zum Entpacken und Yaz0-Komprimieren von `.arc`-Dateien.
+   * **SuperBMD (`SuperBMD.exe`)** – zum Konvertieren von `model.bmd` ↔ FBX/DAE.
+4. **Start:** Doppelklick auf `Start_Studio.bat` und beim ersten Start unter **Einstellungen** deine lokalen Pfade festlegen.
+
+---
+
+## 🇬🇧 English
+
+**Dusk2Moon Studio** is an all-in-one modding suite for **Dusklight** (*The Legend of Zelda: Twilight Princess* PC port), combining a Python desktop workspace with a **Blender Addon (`Dusk2Moon_RoomSuite.py`)** for seamless room, collision, and actor editing.
+
+### ✨ Features
+
+* **Dusk2Moon Studio (`studio/Dusk2Moon_Studio.py`)**
+  * **3-Tab File Explorer:** Switch between **Original** (extracted game files), **Import** (custom 3D models), and **Mod** (active mod workspace) with real-time file and folder search.
+  * **Stage & Room Database:** Automatically identifies stage codes (`R_SP01`, `F_SP103`, `D_MN05`, …) and room archives (`R04_00.arc`, `stg_00.arc`) via localized JSON databases (`studio/locales/<lang>/tp_database.json`).
+  * **Built-in JSON / TXT Editor:** Edit `mod.json`, source files, or locale files right inside the workspace with JSON validation, formatting, and `Ctrl+S`.
+  * **One-Click Pack & Play:** Automatically packages your mod into a `.dusk` archive inside Dusklight's mod directory and launches the game.
+  * **Multilingual UI:** Live language switching between English (`en`) and German (`de`) powered by `studio/locales/<lang>/ui.json`.
+
+* **Blender Addon (`blender_addon/Dusk2Moon_RoomSuite.py`)**
+  * **Room Importer:** Loads compressed `.arc` archives (Yaz0/RARC) as well as unpacked room folders (`bmdr/`, `dzr/`, `kcl/`) directly from the Studio or inside Blender.
+  * **Scene Editing:** Modify visual geometry (`Visual_Mesh`), collision meshes (`Collision_Mesh`), DZR actors, and SCLS exits at exact 1:1 game scale.
+  * **Direct Mod-Overlay Export:** Exports modified rooms either as Yaz0-compressed `.arc` files or unpacked folders straight into `<Mod>/overlay/res/Stage/<Stage>/`.
+
+### ⚙️ Prerequisites & Quickstart
+
+1. **Python 3.10+** (with `tkinter`).
+2. **Blender 4.2+ / 5.x** with **`gclib`** installed (one-click installer included in the Studio's *Addon Setup* dialog).
+3. **External Tools:**
+   * **Wiimms SZS Tools (`wszst.exe`)** – for extracting and Yaz0-compressing `.arc` archives.
+   * **SuperBMD (`SuperBMD.exe`)** – for converting `model.bmd` ↔ FBX/DAE.
+4. **Launch:** Run `Start_Studio.bat` and configure your local paths in **Settings** on first launch.
