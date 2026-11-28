@@ -21,6 +21,7 @@ import os
 import subprocess
 import sys
 import bpy
+import tempfile
 
 
 def get_addon_config_path():
@@ -48,13 +49,11 @@ def load_tool_paths():
             print(f"[D2M] Warnung beim Laden der Config: {exc}")
     return paths
 
-
 def save_tool_paths(scene):
     cfg_path = get_addon_config_path()
     data = {
         "wszst": bpy.path.abspath(scene.d2m_wszst_path).strip(),
         "superbmd": bpy.path.abspath(scene.d2m_superbmd_path).strip(),
-        "kcl_tool": bpy.path.abspath(scene.d2m_kcl_path).strip(),
     }
     try:
         with open(cfg_path, "w", encoding="utf-8") as f:
@@ -69,7 +68,6 @@ def get_tool_path(tool_key):
     prop_map = {
         "wszst": "d2m_wszst_path",
         "superbmd": "d2m_superbmd_path",
-        "kcl_tool": "d2m_kcl_path",
     }
     if scn and prop_map.get(tool_key) and hasattr(scn, prop_map[tool_key]):
         val = bpy.path.abspath(getattr(scn, prop_map[tool_key])).strip()
@@ -134,6 +132,7 @@ class D2M_OT_InstallDependencies(bpy.types.Operator):
                 [sys.executable, "-m", "pip", "install", "--upgrade", "gclib @ git+https://github.com"],
                 check=True
             )
+
             self.report({'INFO'}, "gclib erfolgreich in Blender installiert!")
             return {'FINISHED'}
         except Exception as exc:
@@ -508,7 +507,9 @@ class D2M_OT_ImportRoom(bpy.types.Operator):
         if unpacked_dir:
             work_dir = unpacked_dir
         elif os.path.isfile(src_path) and src_path.lower().endswith(".arc"):
-            extract_dir = os.path.splitext(src_path) + "_extracted"
+            base_name, _ = os.path.splitext(src_path)
+            extract_dir = base_name + "_extracted"
+
             if os.path.exists(extract_dir):
                 shutil.rmtree(extract_dir)
             subprocess.run([get_tool_path("wszst"), "extract", src_path, "-d", extract_dir, "--overwrite"], check=True)
@@ -729,6 +730,23 @@ class D2M_OT_ImportRoom(bpy.types.Operator):
             if imported_meshes:
                 bpy.context.view_layer.objects.active = next(iter(imported_meshes))
                 bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+        for area in context.screen.areas:
+            if area.type == 'VIEW_3D':
+                for space in area.spaces:
+                    if space.type == 'VIEW_3D':
+                        space.clip_start = 10.0
+                        space.clip_end = 100000.0
+                        
+                def _auto_import():
+                    open_d2m_sidebar()
+                    if hasattr(bpy.ops, "d2m") and hasattr(bpy.ops.d2m, "import_room"):
+                        print("[D2M] Starte Auto-Import: bpy.ops.d2m.import_room()")
+                        bpy.ops.d2m.import_room()
+                    open_d2m_sidebar()
+                    return None
+        detected_stage, _ = infer_stage_and_room(src_path)
+        if detected_stage and detected_stage.lower() != "test_blender_export_tp":
+            context.scene.d2m_overlay_stage = detected_stage
 
         self.report({'INFO'}, "Raum erfolgreich aus .ARC in Blender geladen!")
         return {'FINISHED'}
@@ -1156,8 +1174,6 @@ class D2M_OT_ExportRoom(bpy.types.Operator):
         col_vis = bpy.data.collections.get("Visual_Mesh")
 
         if context.scene.d2m_rebuild_bmd and col_vis and len(col_vis.objects) > 0:
-
-            # Alle Visual_Mesh-Objekte sauber vorbereiten (Transforms anwenden, Material sicherstellen)
             for o in bpy.context.scene.objects:
                 o.select_set(False)
 
@@ -1190,41 +1206,18 @@ class D2M_OT_ExportRoom(bpy.types.Operator):
                 for o in bpy.context.scene.objects:
                     o.select_set(False)
 
-            # Nur echte Mesh-Objekte aus Visual_Mesh in temp_room.fbx exportieren
-            for o in bpy.context.scene.objects:
-                o.select_set(o in vis_meshes)
+                mat_json = find_file_recursive(extract_dir, "materials.json") or find_file_recursive(extract_dir, "model_materials.json")
+                tex_headers = find_file_recursive(extract_dir, "tex_headers.json") or find_file_recursive(extract_dir, "model_tex_headers.json")
+                cmd = [get_tool_path("superbmd"), fbx_temp, bmd_out, "--rotate"]
+                if mat_json and os.path.exists(mat_json):
+                    cmd += ["--mat", mat_json]
+                if tex_headers and os.path.exists(tex_headers):
+                    cmd += ["--texheader", tex_headers]
 
-            fbx_temp = os.path.join(out_dir, "bmdr", "temp_room.fbx")
-            bpy.ops.export_scene.fbx(
-                filepath=fbx_temp,
-                use_selection=True,
-                use_active_collection=False,
-                global_scale=1.0,
-                apply_unit_scale=True,
-                axis_forward='-Z',
-                axis_up='Y',
-                mesh_smooth_type='FACE',
-                use_mesh_modifiers=True,
-                add_leaf_bones=False,
-                bake_anim=False
-            )
+                subprocess.run(cmd, check=True)
+                if os.path.exists(fbx_temp):
+                    os.remove(fbx_temp)
 
-            for o in bpy.context.scene.objects:
-                o.select_set(False)
-
-            mat_json = find_file_recursive(extract_dir, "materials.json") or find_file_recursive(extract_dir, "model_materials.json")
-            tex_headers = find_file_recursive(extract_dir, "tex_headers.json") or find_file_recursive(extract_dir, "model_tex_headers.json")
-            cmd = [get_tool_path("superbmd"), fbx_temp, bmd_out, "--rotate"]
-            if mat_json and os.path.exists(mat_json):
-                cmd += ["--mat", mat_json]
-            if tex_headers and os.path.exists(tex_headers):
-                cmd += ["--texheader", tex_headers]
-
-
-
-            subprocess.run(cmd, check=True)
-            if os.path.exists(fbx_temp):
-                os.remove(fbx_temp)
 
         elif orig_bmd and os.path.exists(orig_bmd):
             shutil.copy2(orig_bmd, bmd_out)
@@ -1259,19 +1252,29 @@ class D2M_OT_ExportRoom(bpy.types.Operator):
                 shutil.rmtree(dst_evt_dir)
             shutil.copytree(orig_evt_dir, dst_evt_dir)
 
-        # 5. Optional: Wenn Kontrollhäkchen aktiv -> automatisch zu Yaz0-.ARC packen
+         # 5. Optional: Wenn Kontrollhäkchen aktiv -> automatisch zu Yaz0-.ARC packen
         if context.scene.d2m_pack_arc:
+            from io import BytesIO
+            from gclib.rarc import RARC
+
+            raw_bytes = b""
             if os.path.isfile(src_path) and src_path.lower().endswith(".arc"):
-                from io import BytesIO
-                from gclib.rarc import RARC
+                with open(src_path, "rb") as af:
+                    raw_bytes = af.read()
+                if raw_bytes[:4] != b"RARC":
+                    tmp_in_rarc = os.path.join(out_dir, "_temp_src.rarc")
+                    subprocess.run(
+                        [get_tool_path("wszst"), "decompress", src_path, "-d", tmp_in_rarc, "--overwrite"],
+                        check=True
+                    )
+                    with open(tmp_in_rarc, "rb") as rf_dec:
+                        raw_bytes = rf_dec.read()
+                    if os.path.exists(tmp_in_rarc):
+                        os.remove(tmp_in_rarc)
 
-                tmp_rarc = os.path.join(out_dir, "_temp_uncomp.rarc")
-                subprocess.run([get_tool_path("wszst"), "decompress", src_path, "-d", tmp_rarc, "--overwrite"], check=True)
-
-                with open(tmp_rarc, "rb") as af:
-                    rarc = RARC(BytesIO(af.read()))
-                rarc.read()
-
+            if raw_bytes[:4] == b"RARC":
+                # Originales GameCube-RARC-Archiv gezielt aktualisieren
+                rarc = RARC(BytesIO(raw_bytes))
                 for sub in ("bmdr", "dzr", "kcl", "plc"):
                     src_sub = os.path.join(out_dir, sub)
                     if os.path.exists(src_sub):
@@ -1282,26 +1285,90 @@ class D2M_OT_ExportRoom(bpy.types.Operator):
                                 for entry in rarc.file_entries:
                                     if not entry.is_dir and entry.name.lower() == fn.lower():
                                         entry.data = BytesIO(new_bytes)
-
-                rarc.save_changes()
-                rarc.data.seek(0)
-                with open(tmp_rarc, "wb") as wf:
-                    wf.write(rarc.data.read())
-
                 arc_name = os.path.basename(src_path)
-                arc_out = os.path.join(out_dir, arc_name)
-                subprocess.run([get_tool_path("wszst"), "compress", tmp_rarc, "-d", arc_out, "--yaz0", "--overwrite"], check=True)
-                if os.path.exists(tmp_rarc):
-                    os.remove(tmp_rarc)
-
-                self.report({'INFO'}, f"Raum-Dateien & GCFT-RARC {arc_name} erfolgreich nach {out_dir} exportiert!")
-                return {'FINISHED'}
-
-
-
             else:
-                self.report({'WARNING'}, "Einzeldateien exportiert, aber für .ARC-Packen muss oben eine .arc-Quelle gewählt sein.")
-                return {'FINISHED'}
+                # 1. Prüfen, ob die passende Original-.arc im Studio-'Original'-Ordner liegt
+                stage_name, room_name = infer_stage_and_room(src_path)
+                arc_name = f"{room_name or 'room'}.arc"
+                orig_arc_found = ""
+
+                addon_dir = os.path.dirname(os.path.abspath(__file__))
+                studio_cfg = os.path.join(os.path.dirname(addon_dir), "studio", "config.json")
+                if os.path.exists(studio_cfg) and stage_name and room_name:
+                    try:
+                        with open(studio_cfg, "r", encoding="utf-8") as cf:
+                            orig_root = json.load(cf).get("Original", "").strip()
+                        for cand in (
+                            os.path.join(orig_root, "files", "res", "Stage", stage_name, arc_name),
+                            os.path.join(orig_root, "res", "Stage", stage_name, arc_name),
+                        ):
+                            if os.path.exists(cand):
+                                orig_arc_found = cand
+                                break
+                    except Exception:
+                        pass
+
+                if orig_arc_found:
+                    with open(orig_arc_found, "rb") as af:
+                        orig_bytes = af.read()
+                    if orig_bytes[:4] != b"RARC":
+                        tmp_in_rarc = os.path.join(out_dir, "_temp_src.rarc")
+                        subprocess.run(
+                            [get_tool_path("wszst"), "decompress", orig_arc_found, "-d", tmp_in_rarc, "--overwrite"],
+                            check=True
+                        )
+                        with open(tmp_in_rarc, "rb") as rf_dec:
+                            orig_bytes = rf_dec.read()
+                        if os.path.exists(tmp_in_rarc):
+                            os.remove(tmp_in_rarc)
+
+                    rarc = RARC(BytesIO(orig_bytes))
+                    for sub in ("bmdr", "dzr", "kcl", "plc"):
+                        src_sub = os.path.join(out_dir, sub)
+                        if os.path.exists(src_sub):
+                            for fn in os.listdir(src_sub):
+                                if fn.lower().endswith((".bmd", ".kcl", ".dzr", ".plc")):
+                                    with open(os.path.join(src_sub, fn), "rb") as rf:
+                                        new_bytes = rf.read()
+                                    for entry in rarc.file_entries:
+                                        if not entry.is_dir and entry.name.lower() == fn.lower():
+                                            entry.data = BytesIO(new_bytes)
+                else:
+                    # 2. Fallback: Neues RARC-Archiv über root_node aufbauen
+                    rarc = RARC()
+                    rarc.add_root_directory()
+                    root_node = next(iter(rarc.nodes))
+
+                    for sub in ("bmdr", "dzr", "kcl", "plc"):
+                        src_sub = os.path.join(out_dir, sub)
+                        if os.path.isdir(src_sub):
+                            dir_type = sub.upper().ljust(4)[:4]
+                            sub_res = rarc.add_new_directory(sub, dir_type, root_node)
+                            _, sub_node = sub_res if isinstance(sub_res, tuple) else (None, sub_res)
+                            for fn in sorted(os.listdir(src_sub)):
+                                if fn.lower().endswith((".bmd", ".kcl", ".dzr", ".plc")):
+                                    with open(os.path.join(src_sub, fn), "rb") as rf:
+                                        rarc.add_new_file(fn, BytesIO(rf.read()), sub_node)
+
+
+ 
+                _, room_name = infer_stage_and_room(src_path)
+                arc_name = f"{room_name or 'room'}.arc"
+
+            rarc.save_changes()
+            rarc.data.seek(0)
+            tmp_rarc = os.path.join(out_dir, "_temp_uncomp.rarc")
+            with open(tmp_rarc, "wb") as wf:
+                wf.write(rarc.data.read())
+
+            arc_out = os.path.join(out_dir, arc_name)
+            subprocess.run([get_tool_path("wszst"), "compress", tmp_rarc, "-d", arc_out, "--yaz0", "--overwrite"], check=True)
+            if os.path.exists(tmp_rarc):
+                os.remove(tmp_rarc)
+
+            self.report({'INFO'}, f"Raum-Dateien & GCFT-RARC {arc_name} erfolgreich nach {out_dir} exportiert!")
+            return {'FINISHED'}
+
 
         self.report({'INFO'}, f"Ungepackter Raumordner '{os.path.basename(out_dir)}' erfolgreich nach {out_dir} exportiert!")
         return {'FINISHED'}
@@ -1453,7 +1520,115 @@ class D2M_PT_MainPanel(bpy.types.Panel):
         box3.prop(scene, "d2m_pack_arc", text="Zu .ARC packen (Yaz0)")
         box3.prop(scene, "d2m_rebuild_bmd", text="3D-Modell (model.bmd) neu bauen")
         box3.operator("d2m.export_room", icon='CHECKMARK')
+        
+        box_ov = layout.box()
+        box_ov.label(text="Dusklight Mod-Overlay:", icon="EXPORT")
+        box_ov.prop(scene, "d2m_overlay_stage", text="Stage")
+        box_ov.prop(scene, "d2m_overlay_unpacked")
+        box_ov.operator("d2m.export_to_overlay", icon="FILE_TICK")
+        
 
+
+def detect_active_mod_dir():
+    """Ermittelt den aktiven Mod-Ordner über --mod-dir oder automatisch aus studio/config.json."""
+    if "--" in sys.argv:
+        extra = sys.argv[sys.argv.index("--") + 1:]
+        if "--mod-dir" in extra:
+            idx = extra.index("--mod-dir") + 1
+            if idx < len(extra) and os.path.isdir(extra[idx]):
+                return extra[idx]
+
+    addon_dir = os.path.dirname(os.path.abspath(__file__))
+    studio_cfg = os.path.join(os.path.dirname(addon_dir), "studio", "config.json")
+    if os.path.exists(studio_cfg):
+        try:
+            with open(studio_cfg, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            mod_dir = data.get("Mod", "").strip()
+            if mod_dir and os.path.isdir(mod_dir):
+                return mod_dir
+        except Exception:
+            pass
+    return ""
+
+
+def infer_stage_and_room(src_path):
+    """Leitet Stage-Name (z. B. R_SP01) und Raum-Name (z. B. R04_00) aus dem Quellpfad ab."""
+    norm = os.path.normpath(src_path)
+    parts = norm.split(os.sep)
+    room_name, _ = os.path.splitext(os.path.basename(norm))
+    stage_name = ""
+
+    for i, part in enumerate(parts):
+        if part.lower() == "stage" and i + 1 < len(parts):
+            stage_name = parts[i + 1]
+            if i + 2 < len(parts):
+                room_name, _ = os.path.splitext(parts[i + 2])
+            break
+
+    if not stage_name and len(parts) >= 2:
+        stage_name = parts[-2]
+    return stage_name, room_name
+
+
+
+class D2M_OT_ExportToOverlay(bpy.types.Operator):
+    bl_idname = "d2m.export_to_overlay"
+    bl_label = "Direkt ins Mod-Overlay exportieren"
+    bl_description = "Exportiert den Raum und kopiert ihn direkt nach <Mod>/overlay/res/Stage/<Stage>/"
+
+    def execute(self, context):
+        mod_dir = detect_active_mod_dir()
+        if not mod_dir:
+            self.report({'ERROR'}, "Kein aktiver Mod-Ordner in studio/config.json gefunden!")
+            return {'CANCELLED'}
+
+        src_path = bpy.path.abspath(context.scene.d2m_import_path)
+        _, room_name = infer_stage_and_room(src_path)
+        stage_name = context.scene.d2m_overlay_stage.strip()
+        if not stage_name or not room_name:
+            self.report({'ERROR'}, "Bitte trage im Overlay-Feld einen gültigen Stage-Namen ein (z. B. R_SP01)!")
+            return {'CANCELLED'}
+
+        # 1. Regulären Export ausführen (erzeugt bmdr/, dzr/, kcl/ und ggf. .arc im Export-Ordner)
+        old_pack = getattr(context.scene, "d2m_pack_arc", True)
+        unpacked_mode = getattr(context.scene, "d2m_overlay_unpacked", False)
+        if hasattr(context.scene, "d2m_pack_arc"):
+            context.scene.d2m_pack_arc = not unpacked_mode
+
+        res = bpy.ops.d2m.export_room()
+        if hasattr(context.scene, "d2m_pack_arc"):
+            context.scene.d2m_pack_arc = old_pack
+        if res != {'FINISHED'}:
+            return res
+
+        out_dir = bpy.path.abspath(context.scene.d2m_export_dir)
+        overlay_stage_dir = os.path.join(mod_dir, "overlay", "res", "Stage", stage_name)
+        os.makedirs(overlay_stage_dir, exist_ok=True)
+
+        if unpacked_mode:
+            # Ungepackten Raum-Ordner (<Mod>/overlay/res/Stage/<Stage>/<Room>/) schreiben
+            target_room_dir = os.path.join(overlay_stage_dir, room_name)
+            os.makedirs(target_room_dir, exist_ok=True)
+            for sub in ("bmdr", "dzr", "kcl", "plc"):
+                src_sub = os.path.join(out_dir, sub)
+                if os.path.exists(src_sub):
+                    dst_sub = os.path.join(target_room_dir, sub)
+                    if os.path.exists(dst_sub):
+                        shutil.rmtree(dst_sub)
+                    shutil.copytree(src_sub, dst_sub)
+            self.report({'INFO'}, f"Ungepackt ins Mod-Overlay exportiert: {target_room_dir}")
+        else:
+            # Gepackte .arc-Datei (<Mod>/overlay/res/Stage/<Stage>/<Room>.arc) kopieren
+            arc_file = os.path.join(out_dir, f"{room_name}.arc")
+            if not os.path.exists(arc_file):
+                self.report({'ERROR'}, f"Erzeugte .arc nicht gefunden: {arc_file}")
+                return {'CANCELLED'}
+            dst_arc = os.path.join(overlay_stage_dir, f"{room_name}.arc")
+            shutil.copy2(arc_file, dst_arc)
+            self.report({'INFO'}, f"Ins Mod-Overlay exportiert: {dst_arc}")
+
+        return {'FINISHED'}
 
 
 classes = (
@@ -1462,28 +1637,35 @@ classes = (
     D2M_OT_AddSCLS,
     D2M_OT_RemoveSCLS,
     D2M_OT_ApplySCLSToTrigger,
+    D2M_OT_InstallDependencies,
+    D2M_OT_SelectUnpackedDir,
     D2M_OT_ImportRoom,
     D2M_OT_AddActor,
     D2M_OT_ExportRoom,
+    D2M_OT_ExportToOverlay,
     D2M_PT_MainPanel,
-    D2M_OT_SelectUnpackedDir,
 )
-
 
 
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
+
     bpy.types.Scene.d2m_import_path = bpy.props.StringProperty(
         name="Quelle (.arc oder Ordner)",
         description="Wähle direkt eine R01_00.arc Datei oder einen entpackten Ordner",
         subtype='FILE_PATH'
     )
+
+    default_build_dir = os.path.join(tempfile.gettempdir(), "Dusk2Moon_Build")
+    os.makedirs(default_build_dir, exist_ok=True)
     bpy.types.Scene.d2m_export_dir = bpy.props.StringProperty(
         name="Export-Ordner",
         description="Zielordner für die neu generierten Dateien",
-        subtype='DIR_PATH'
+        subtype='DIR_PATH',
+        default=default_build_dir
     )
+
     bpy.types.Scene.d2m_actor_preset = bpy.props.EnumProperty(
         name="Actor-Vorlage",
         items=[
@@ -1497,7 +1679,6 @@ def register():
             ("Npc_tkj", "Goldenes Huhn (Npc_tkj)", "Gleit-Huhn"),
         ],
         default="carry00"
-    
     )
     bpy.types.Scene.d2m_scls_items = bpy.props.CollectionProperty(type=D2M_SCLS_Item)
     bpy.types.Scene.d2m_scls_index = bpy.props.IntProperty(name="SCLS Index", default=0)
@@ -1508,12 +1689,12 @@ def register():
         default=False
     )
     bpy.types.Scene.d2m_rebuild_bmd = bpy.props.BoolProperty(
-    name="3D-Modell (model.bmd) neu bauen",
-    description="Kompiliert Visual_Mesh über SuperBMD neu in model.bmd",
-    default=False
+        name="3D-Modell (model.bmd) neu bauen",
+        description="Kompiliert Visual_Mesh über SuperBMD neu in model.bmd",
+        default=False
     )
-    saved_paths = load_tool_paths()
 
+    saved_paths = load_tool_paths()
     bpy.types.Scene.d2m_wszst_path = bpy.props.StringProperty(
         name="wszst.exe",
         subtype='FILE_PATH',
@@ -1526,33 +1707,76 @@ def register():
         default=saved_paths.get("superbmd", ""),
         update=lambda self, ctx: save_tool_paths(self)
     )
-    bpy.types.Scene.d2m_kcl_path = bpy.props.StringProperty(
-        name="KCL-Tool",
-        subtype='FILE_PATH',
-        default=saved_paths.get("kcl_tool", ""),
-        update=lambda self, ctx: save_tool_paths(self)
-    )
     bpy.types.Scene.d2m_show_settings = bpy.props.BoolProperty(
         name="Tool-Pfade & Setup",
         default=False
     )
-
+    bpy.types.Scene.d2m_overlay_unpacked = bpy.props.BoolProperty(
+        name="Ungepackt ins Overlay (statt .arc)",
+        description="Kopiert bmdr/, dzr/ und kcl/ als Ordner statt als .arc in overlay/res/Stage/",
+        default=False
+    )
+    bpy.types.Scene.d2m_overlay_stage = bpy.props.StringProperty(
+        name="Stage-Ordner",
+        description="Ziel-Stage im Mod-Overlay (z. B. R_SP01 oder F_SP103)",
+        default="R_SP01"
+    )
 
 
 def unregister():
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
-    del bpy.types.Scene.d2m_import_path
-    del bpy.types.Scene.d2m_export_dir
-    del bpy.types.Scene.d2m_actor_preset
-    del bpy.types.Scene.d2m_scls_items
-    del bpy.types.Scene.d2m_scls_index
-    del bpy.types.Scene.d2m_pack_arc
-    del bpy.types.Scene.d2m_rebuild_bmd
+    for prop in (
+        "d2m_import_path", "d2m_export_dir", "d2m_actor_preset",
+        "d2m_scls_items", "d2m_scls_index", "d2m_pack_arc",
+        "d2m_rebuild_bmd", "d2m_wszst_path", "d2m_superbmd_path",
+        "d2m_show_settings", "d2m_overlay_unpacked", "d2m_overlay_stage"
+    ):
+        if hasattr(bpy.types.Scene, prop):
+            delattr(bpy.types.Scene, prop)
+   
+def open_d2m_sidebar():
+    # Exakten bl_category-Namen direkt aus den registrierten Panel-Klassen lesen
+    category_name = "Dusk2Moon"
+    for cls in globals().get("classes", ()):
+        if issubclass(cls, bpy.types.Panel) and getattr(cls, "bl_category", ""):
+            category_name = cls.bl_category
+            break
+
+    wm = getattr(bpy.context, "window_manager", None)
+    if not wm:
+        return
+
+    # Schritt 1: Seitenleiste öffnen und Neuzeichnen anstoßen
+    for window in wm.windows:
+        for area in window.screen.areas:
+            if area.type == 'VIEW_3D':
+                for space in area.spaces:
+                    if space.type == 'VIEW_3D':
+                        space.show_region_ui = True
+                area.tag_redraw()
+
+    # Schritt 2: Kurz danach (nach dem ersten Zeichnen der Tabs) den Reiter aktivieren
+    def _activate_tab():
+        for window in bpy.context.window_manager.windows:
+            for area in window.screen.areas:
+                if area.type == 'VIEW_3D':
+                    for region in area.regions:
+                        if region.type == 'UI':
+                            try:
+                                region.active_panel_category = category_name
+                            except Exception as exc:
+                                print(f"[D2M] Tab-Wechsel Hinweis ({category_name}): {exc}")
+                    area.tag_redraw()
+        return None
+
+    bpy.app.timers.register(_activate_tab, first_interval=0.15)
+
 
 if __name__ == "__main__":
     register()
     print("[D2M] Addon registriert. sys.argv =", sys.argv)
+    bpy.app.timers.register(open_d2m_sidebar, first_interval=0.3)
 
     if "--" in sys.argv:
         extra_args = sys.argv[sys.argv.index("--") + 1:]
@@ -1562,27 +1786,44 @@ if __name__ == "__main__":
                 passed_file = extra_args[arc_idx]
                 print("[D2M] Übergebene Datei:", passed_file)
 
-                
-                # Nur echte FILE_PATH-StringProperties (keine Enum-Dropdowns!) prüfen
-                for prop_id, prop_def in bpy.types.Scene.bl_rna.properties.items():
-                    if (
-                        prop_id.startswith("d2m_")
-                        and prop_def.type == 'STRING'
-                        and prop_def.subtype == 'FILE_PATH'
-                        and not any(k in prop_id for k in ("wszst", "superbmd", "export"))
-                    ):
-                        setattr(bpy.context.scene, prop_id, passed_file)
-                        print(f"[D2M] {prop_id} = {passed_file}")
-                        break
+                if passed_file.lower().endswith((".fbx", ".obj", ".dae", ".blend")):
+                    def _import_custom_model():
+                        open_d2m_sidebar()
+                        _, ext = os.path.splitext(passed_file)
+                        ext = ext.lower()
+                        if ext == ".fbx":
+                            bpy.ops.import_scene.fbx(filepath=passed_file)
+                        elif ext == ".obj":
+                            bpy.ops.wm.obj_import(filepath=passed_file)
+                        elif ext == ".dae":
+                            bpy.ops.wm.collada_import(filepath=passed_file)
+                        elif ext == ".blend":
+                            with bpy.data.libraries.load(passed_file, link=False) as (data_from, data_to):
+                                data_to.objects = data_from.objects
+                            for obj in data_to.objects:
+                                if obj is not None:
+                                    bpy.context.collection.objects.link(obj)
+                        return None
 
-                def _auto_import():
-                    if hasattr(bpy.ops, "d2m"):
-                        for op_name in dir(bpy.ops.d2m):
-                            if "import" in op_name.lower():
-                                print(f"[D2M] Starte Auto-Import: bpy.ops.d2m.{op_name}()")
-                                getattr(bpy.ops.d2m, op_name)()
-                                break
-                    return None
+                    bpy.app.timers.register(_import_custom_model, first_interval=0.5)
+                else:
+                    for prop_id, prop_def in bpy.types.Scene.bl_rna.properties.items():
+                        if (
+                            prop_id.startswith("d2m_")
+                            and prop_def.type == 'STRING'
+                            and prop_def.subtype == 'FILE_PATH'
+                            and not any(k in prop_id for k in ("wszst", "superbmd", "export"))
+                        ):
+                            setattr(bpy.context.scene, prop_id, passed_file)
+                            print(f"[D2M] {prop_id} = {passed_file}")
+                            break
 
-                bpy.app.timers.register(_auto_import, first_interval=0.5)
+                    def _auto_import():
+                        if hasattr(bpy.ops, "d2m") and hasattr(bpy.ops.d2m, "import_room"):
+                            print("[D2M] Starte Auto-Import: bpy.ops.d2m.import_room()")
+                            bpy.ops.d2m.import_room()
+                        return None
+
+                    bpy.app.timers.register(_auto_import, first_interval=0.5)
+
 

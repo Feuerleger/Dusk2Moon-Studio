@@ -279,6 +279,42 @@ class Dusk2MoonStudio(tk.Tk):
         )
         self.explorer_title.pack(side="left", fill="both", expand=True)
         tk.Frame(explorer_box, bg=self.colors["border"], height=1).pack(side="top", fill="x")
+        
+        # Suchleiste oberhalb des Dateibaums
+        search_bar = tk.Frame(explorer_box, bg=self.colors["bg_panel"], height=32)
+        search_bar.pack(side="top", fill="x", padx=6, pady=(6, 2))
+        search_bar.pack_propagate(False)
+
+        self.search_var = tk.StringVar()
+        self.search_entry = tk.Entry(
+            search_bar,
+            textvariable=self.search_var,
+            bg=self.colors["bg_elevated"],
+            fg=self.colors["text"],
+            insertbackground="#FFFFFF",
+            relief="flat",
+            font=("Segoe UI", 9)
+        )
+        self.search_entry.pack(side="left", fill="both", expand=True, ipady=2, padx=(0, 4))
+
+        clear_search_btn = tk.Button(
+            search_bar,
+            text="✕",
+            command=self._clear_explorer_search,
+            bg=self.colors["bg_elevated"],
+            fg=self.colors["text_muted"],
+            activebackground=self.colors["bg_hover"],
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            width=3,
+            cursor="hand2",
+            font=("Segoe UI", 8)
+        )
+        clear_search_btn.pack(side="right", fill="y")
+
+        self._search_after_id = None
+        self.search_var.trace_add("write", self._on_search_changed)
 
         tree_wrap = tk.Frame(explorer_box, bg=self.colors["bg_panel"])
         tree_wrap.pack(side="top", fill="both", expand=True, padx=4, pady=4)
@@ -290,23 +326,62 @@ class Dusk2MoonStudio(tk.Tk):
         vsb.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewOpen>>", self._on_tree_expand)
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+        self._build_tree_context_menu()
 
-        # Rechter Arbeitsbereich
+
+        # Rechter Arbeitsbereich mit umschaltbaren Reitern (Konsole vs. JSON/TXT-Editor)
         workspace = tk.Frame(paned, bg=self.colors["bg_main"])
-        info_bar = tk.Frame(workspace, bg=self.colors["bg_panel"], height=34)
-        info_bar.pack(side="top", fill="x")
-        info_bar.pack_propagate(False)
+
+        # Obere Reiter-Leiste
+        ws_tabbar = tk.Frame(workspace, bg=self.colors["bg_panel"], height=36)
+        ws_tabbar.pack(side="top", fill="x")
+        ws_tabbar.pack_propagate(False)
+
+        self.ws_tab_buttons = {}
+        for tab_id, tab_title in (
+            ("console", "Konsole / Debugging"),
+            ("editor", "JSON / TXT Editor"),
+        ):
+            btn = tk.Button(
+                ws_tabbar,
+                text=tab_title,
+                command=lambda tid=tab_id: self.switch_workspace_tab(tid),
+                bg=self.colors["bg_panel"],
+                fg=self.colors["text_muted"],
+                activebackground=self.colors["bg_elevated"],
+                activeforeground="#FFFFFF",
+                relief="flat",
+                bd=0,
+                padx=16,
+                pady=8,
+                cursor="hand2",
+                font=("Segoe UI", 9, "bold")
+            )
+            btn.pack(side="left", fill="y")
+            self.ws_tab_buttons[tab_id] = btn
 
         self.info_label = tk.Label(
-            info_bar, text="Bereit · Wähle links eine Datei aus oder starte ein Tool.",
-            bg=self.colors["bg_panel"], fg=self.colors["text"],
-            anchor="w", padx=14, font=("Segoe UI", 9)
+            ws_tabbar,
+            text="Bereit · Wähle links eine Datei aus",
+            bg=self.colors["bg_panel"],
+            fg=self.colors["text_muted"],
+            anchor="e",
+            padx=14,
+            font=("Segoe UI", 8)
         )
-        self.info_label.pack(side="left", fill="both", expand=True)
+        self.info_label.pack(side="right", fill="both", expand=True)
+
         tk.Frame(workspace, bg=self.colors["border"], height=1).pack(side="top", fill="x")
 
+        # Container für die wechselbaren Ansichten
+        ws_stack = tk.Frame(workspace, bg=self.colors["bg_main"])
+        ws_stack.pack(side="top", fill="both", expand=True)
+
+        # --- Ansicht 1: Konsole / Debugging ---
+        self.console_frame = tk.Frame(ws_stack, bg=self.colors["bg_main"])
+        console_sb = ttk.Scrollbar(self.console_frame, orient="vertical", style="Vertical.TScrollbar")
         self.workspace_text = tk.Text(
-            workspace,
+            self.console_frame,
             bg=self.colors["bg_main"],
             fg=self.colors["text"],
             insertbackground="#FFFFFF",
@@ -314,9 +389,65 @@ class Dusk2MoonStudio(tk.Tk):
             font=("Cascadia Code", 10),
             bd=0,
             padx=16,
-            pady=12
+            pady=12,
+            yscrollcommand=console_sb.set
         )
-        self.workspace_text.pack(side="top", fill="both", expand=True)
+        console_sb.configure(command=self.workspace_text.yview)
+        console_sb.pack(side="right", fill="y")
+        self.workspace_text.pack(side="left", fill="both", expand=True)
+
+        # --- Ansicht 2: JSON / TXT Editor ---
+        self.editor_frame = tk.Frame(ws_stack, bg=self.colors["bg_main"])
+        self.current_editor_file = ""
+
+        editor_toolbar = tk.Frame(self.editor_frame, bg=self.colors["bg_elevated"], height=38)
+        editor_toolbar.pack(side="top", fill="x")
+        editor_toolbar.pack_propagate(False)
+
+        self.editor_file_label = tk.Label(
+            editor_toolbar,
+            text="Keine Datei geöffnet (klicke links auf eine .json oder .txt Datei)",
+            bg=self.colors["bg_elevated"],
+            fg=self.colors["text"],
+            anchor="w",
+            padx=12,
+            font=("Segoe UI", 9)
+        )
+        self.editor_file_label.pack(side="left", fill="both", expand=True)
+
+        self._make_flat_button(
+            editor_toolbar, "✨ JSON formatieren", self._format_editor_json
+        ).pack(side="right", padx=(4, 10), pady=4)
+
+        self._make_flat_button(
+            editor_toolbar, "💾 Speichern (Strg+S)", self._save_editor_file, primary=True
+        ).pack(side="right", padx=4, pady=4)
+
+        tk.Frame(self.editor_frame, bg=self.colors["border"], height=1).pack(side="top", fill="x")
+
+        editor_sb = ttk.Scrollbar(self.editor_frame, orient="vertical", style="Vertical.TScrollbar")
+        self.editor_text = tk.Text(
+            self.editor_frame,
+            bg=self.colors["bg_main"],
+            fg=self.colors["text"],
+            insertbackground="#FFFFFF",
+            selectbackground=self.colors["accent"],
+            font=("Cascadia Code", 10),
+            undo=True,
+            bd=0,
+            padx=16,
+            pady=12,
+            yscrollcommand=editor_sb.set
+        )
+        editor_sb.configure(command=self.editor_text.yview)
+        editor_sb.pack(side="right", fill="y")
+        self.editor_text.pack(side="left", fill="both", expand=True)
+        self.editor_text.bind("<Control-s>", lambda _e: self._save_editor_file())
+
+        self.switch_workspace_tab("console")
+
+        paned.add(explorer_box, minsize=220)
+        paned.add(workspace, minsize=400)
 
         paned.add(explorer_box, minsize=220)
         paned.add(workspace, minsize=400)
@@ -329,6 +460,7 @@ class Dusk2MoonStudio(tk.Tk):
         cv.itemconfigure(txt_id, fill="#FFFFFF" if entering else self.colors["text_muted"])
 
     def switch_tree_tab(self, tab_name):
+        if hasattr(self, "search_var"): self.search_var.set("")
         self.active_tab.set(tab_name)
         for name, (cv, bar_id, txt_id) in self.tab_buttons.items():
             if name == tab_name:
@@ -364,6 +496,68 @@ class Dusk2MoonStudio(tk.Tk):
             values=[root_path]
         )
         self._insert_children(root_node, root_path)
+    def _clear_explorer_search(self):
+        if hasattr(self, "search_var"):
+            self.search_var.set("")
+
+    def _on_search_changed(self, *_args):
+        if self._search_after_id:
+            self.after_cancel(self._search_after_id)
+        # Kurzes Debouncing (180 ms), damit schnelles Tippen flüssig bleibt
+        self._search_after_id = self.after(180, self._apply_explorer_filter)
+
+    def _apply_explorer_filter(self):
+        self._search_after_id = None
+        query = self.search_var.get().strip().lower()
+        root_dir = self.paths.get(self.active_tab.get(), "")
+
+        if not query:
+            self.populate_tree(root_dir)
+            return
+
+        self.tree.delete(*self.tree.get_children())
+        if not root_dir or not os.path.exists(root_dir):
+            self.tree.insert("", "end", text="[Kein gültiger Ordner]")
+            return
+
+        skip_dirs = {".git", ".github", "__pycache__", "node_modules"}
+        matches = []
+        max_results = 200
+
+        for root, dirs, files in os.walk(root_dir):
+            dirs[:] = [d for d in dirs if d not in skip_dirs]
+
+            for d in sorted(dirs, key=str.lower):
+                if query in d.lower():
+                    full_dir = os.path.join(root, d)
+                    rel_dir = os.path.relpath(full_dir, root_dir)
+                    matches.append((f"📁 {rel_dir}", full_dir, True))
+                    if len(matches) >= max_results:
+                        break
+            if len(matches) >= max_results:
+                break
+
+            for fn in sorted(files, key=str.lower):
+                if query in fn.lower():
+                    full_path = os.path.join(root, fn)
+                    rel_path = os.path.relpath(full_path, root_dir)
+                    matches.append((rel_path, full_path, False))
+                    if len(matches) >= max_results:
+                        break
+            if len(matches) >= max_results:
+                break
+
+        if not matches:
+            self.tree.insert("", "end", text=f"Keine Treffer für '{query}'")
+            return
+
+        for label, full_path, is_dir in matches:
+            node = self.tree.insert("", "end", text=label, values=[full_path])
+            if is_dir:
+                self.tree.insert(node, "end", text="...")
+
+        if len(matches) >= max_results:
+            self.tree.insert("", "end", text=f"... (erste {max_results} Treffer angezeigt)")
 
     def _insert_children(self, parent, path):
         try:
@@ -386,21 +580,200 @@ class Dusk2MoonStudio(tk.Tk):
             self.tree.delete(children)
             self._insert_children(node, vals)
 
+    def switch_workspace_tab(self, tab_id):
+        for tid, btn in self.ws_tab_buttons.items():
+            if tid == tab_id:
+                btn.configure(bg=self.colors["bg_main"], fg="#FFFFFF")
+            else:
+                btn.configure(bg=self.colors["bg_panel"], fg=self.colors["text_muted"])
+
+        if tab_id == "editor":
+            self.console_frame.pack_forget()
+            self.editor_frame.pack(fill="both", expand=True)
+        else:
+            self.editor_frame.pack_forget()
+            self.console_frame.pack(fill="both", expand=True)
+
+    def _open_file_in_editor(self, filepath):
+        try:
+            with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read()
+            self.current_editor_file = filepath
+            self.editor_file_label.configure(text=f"Datei: {filepath}")
+            self.editor_text.delete("1.0", "end")
+            self.editor_text.insert("1.0", content)
+            self.switch_workspace_tab("editor")
+        except Exception as exc:
+            messagebox.showerror("Fehler beim Öffnen", f"Datei konnte nicht geladen werden:\n{exc}")
+
+    def _format_editor_json(self):
+        raw = self.editor_text.get("1.0", "end-1c").strip()
+        if not raw:
+            return
+        try:
+            parsed = json.loads(raw)
+            formatted = json.dumps(parsed, indent=4, ensure_ascii=False)
+            self.editor_text.delete("1.0", "end")
+            self.editor_text.insert("1.0", formatted + "\n")
+        except json.JSONDecodeError as exc:
+            messagebox.showerror(
+                "Ungültiges JSON",
+                f"JSON-Syntaxfehler in Zeile {exc.lineno}, Spalte {exc.colno}:\n{exc.msg}"
+            )
+
+    def _save_editor_file(self):
+        if not self.current_editor_file:
+            chosen = filedialog.asksaveasfilename(
+                title="Datei speichern unter",
+                defaultextension=".json",
+                filetypes=[("JSON-Dateien", "*.json"), ("Textdateien", "*.txt"), ("Alle Dateien", "*.*")]
+            )
+            if not chosen:
+                return
+            self.current_editor_file = chosen
+
+        content = self.editor_text.get("1.0", "end-1c")
+        if self.current_editor_file.lower().endswith((".json", ".json.in")):
+            try:
+                json.loads(content)
+            except json.JSONDecodeError as exc:
+                if not messagebox.askyesno(
+                    "JSON-Warnung",
+                    f"Die Datei enthält einen JSON-Fehler (Zeile {exc.lineno}):\n{exc.msg}\n\nTrotzdem speichern?"
+                ):
+                    return
+
+        try:
+            with open(self.current_editor_file, "w", encoding="utf-8") as f:
+                f.write(content)
+            self.editor_file_label.configure(text=f"Datei: {self.current_editor_file}  [Gespeichert]")
+            self.workspace_text.insert("end", f"\n[SAVE] Datei gespeichert: {self.current_editor_file}\n")
+        except Exception as exc:
+            messagebox.showerror("Speichern fehlgeschlagen", f"Konnte Datei nicht speichern:\n{exc}")
+
     def _on_tree_select(self, _event):
         node = self.tree.focus()
         vals = self.tree.item(node, "values")
-        if vals:
-            sel_path = vals
-            self.info_label.configure(text=f"Ausgewählt [{self.active_tab.get()}]: {sel_path}")
-            if os.path.isfile(sel_path):
-                size_kb = os.path.getsize(sel_path) / 1024
-                self.workspace_text.delete("1.0", "end")
-                self.workspace_text.insert("end", f"Datei: {sel_path}\nGröße: {size_kb:.2f} KB\n")
+        if not vals:
+            return
+
+        sel_path = next(iter(vals))
+
+        if os.path.isfile(sel_path):
+            size_kb = os.path.getsize(sel_path) / 1024
+            self.info_label.configure(text=f"{os.path.basename(sel_path)} ({size_kb:.1f} KB)")
+
+            text_exts = {".json", ".in", ".txt", ".cpp", ".hpp", ".h", ".c", ".py", ".md", ".log", ".cmake"}
+            _, ext = os.path.splitext(sel_path)
+            if ext.lower() in text_exts or os.path.basename(sel_path).lower() == "cmakelists.txt":
+                self._open_file_in_editor(sel_path)
+        else:
+            self.info_label.configure(text=f"Ordner: {os.path.basename(sel_path)}")
 
     def get_selected_path(self):
         node = self.tree.focus()
         vals = self.tree.item(node, "values")
         return vals if vals else ""
+    def _build_tree_context_menu(self):
+        self.tree_menu = tk.Menu(
+            self, tearoff=0,
+            bg=self.colors["bg_elevated"], fg=self.colors["text"],
+            activebackground=self.colors["accent"], activeforeground="#FFFFFF",
+            font=("Segoe UI", 9)
+        )
+        self.tree_menu.add_command(
+            label="📂 Im Windows Explorer öffnen",
+            command=self._ctx_open_in_explorer
+        )
+        self.tree_menu.add_command(
+            label="📥 In Mod-Overlay kopieren",
+            command=self._ctx_copy_to_mod_overlay
+        )
+        self.tree_menu.add_separator()
+        self.tree_menu.add_command(
+            label="🗑️ Datei / Ordner löschen",
+            command=self._ctx_delete_item
+        )
+        self.tree.bind("<Button-3>", self._on_tree_right_click)
+
+    def _on_tree_right_click(self, event):
+        row_id = self.tree.identify_row(event.y)
+        if not row_id:
+            return
+        self.tree.selection_set(row_id)
+        self.tree.focus(row_id)
+        self._on_tree_select(None)
+        try:
+            self.tree_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.tree_menu.grab_release()
+
+    def _ctx_open_in_explorer(self):
+        sel = self.get_selected_path()
+        if not sel or not os.path.exists(sel):
+            return
+        norm = os.path.normpath(sel)
+        subprocess.Popen(["explorer", "/select,", norm])
+
+    def _ctx_copy_to_mod_overlay(self):
+        sel = self.get_selected_path()
+        if not sel or not os.path.exists(sel):
+            return
+
+        mod_dir = self.paths.get("Mod", "").strip()
+        if not mod_dir or not os.path.exists(mod_dir):
+            messagebox.showwarning("Mod-Ordner fehlt", "Bitte lege zuerst unter 'Einstellungen' einen gültigen Mod-Ordner fest.")
+            return
+
+        # Spiegelt automatisch den Spielpfad ab 'res/...' (z. B. res/Stage/R_SP01/R01_00.arc)
+        norm = os.path.normpath(sel)
+        parts = norm.split(os.sep)
+        lower_parts = [p.lower() for p in parts]
+
+        if "res" in lower_parts:
+            res_idx = lower_parts.index("res")
+            rel_overlay = os.path.join("overlay", *parts[res_idx:])
+        else:
+            rel_overlay = os.path.join("overlay", os.path.basename(norm))
+
+        dst_path = os.path.join(mod_dir, rel_overlay)
+
+        try:
+            if os.path.isdir(norm):
+                shutil.copytree(norm, dst_path, dirs_exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+                shutil.copy2(norm, dst_path)
+
+            self.workspace_text.insert("end", f"\n[COPY] Ins Mod-Overlay kopiert:\n       {dst_path}\n")
+            if self.active_tab.get() == "Mod":
+                self.switch_tree_tab("Mod")
+        except Exception as exc:
+            messagebox.showerror("Kopieren fehlgeschlagen", f"Konnte nicht ins Mod-Overlay kopieren:\n{exc}")
+
+    def _ctx_delete_item(self):
+        sel = self.get_selected_path()
+        if not sel or not os.path.exists(sel):
+            return
+
+        active_root = self.paths.get(self.active_tab.get(), "").strip()
+        if active_root and os.path.abspath(sel) == os.path.abspath(active_root):
+            messagebox.showwarning("Nicht erlaubt", "Der Hauptordner des Tabs selbst kann nicht gelöscht werden.")
+            return
+
+        kind = "Ordner" if os.path.isdir(sel) else "Datei"
+        if not messagebox.askyesno("Löschen bestätigen", f"Möchtest du diese {kind} wirklich endgültig löschen?\n\n{sel}"):
+            return
+
+        try:
+            if os.path.isdir(sel):
+                shutil.rmtree(sel)
+            else:
+                os.remove(sel)
+            self.workspace_text.insert("end", f"\n[DEL] {kind} gelöscht: {sel}\n")
+            self.switch_tree_tab(self.active_tab.get())
+        except Exception as exc:
+            messagebox.showerror("Löschen fehlgeschlagen", f"Konnte {kind} nicht löschen:\n{exc}")
 
     def launch_blender(self):
         sel = self.get_selected_path()
@@ -960,7 +1333,8 @@ class Dusk2MoonStudio(tk.Tk):
                 self.workspace_text.insert("end", f"=== Letztes Dusklight-Log: {logs[-1]} ===\n\n{content}")
                 return
         self.workspace_text.insert("end", "\n[DEBUG] Kein Dusklight-Log-Ordner gefunden.\n")
-
+        self.switch_workspace_tab("console")
+        
     def on_help(self):
         messagebox.showinfo(
             "Hilfe – Dusk2Moon Studio",
@@ -1002,16 +1376,7 @@ class Dusk2MoonStudio(tk.Tk):
             self.tree.delete(children[0])
             self._insert_children(node, vals[0])
 
-    def _on_tree_select(self, _event):
-        node = self.tree.focus()
-        vals = self.tree.item(node, "values")
-        if vals:
-            sel_path = vals[0]
-            self.info_label.configure(text=f"Ausgewählt [{self.active_tab.get()}]: {sel_path}")
-            if os.path.isfile(sel_path):
-                size_kb = os.path.getsize(sel_path) / 1024
-                self.workspace_text.delete("1.0", "end")
-                self.workspace_text.insert("end", f"Datei: {sel_path}\nGröße: {size_kb:.2f} KB\n")
+
 
     def get_selected_path(self):
         node = self.tree.focus()
