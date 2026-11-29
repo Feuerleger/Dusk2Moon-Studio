@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Dusk2Moon Room Suite (TP GC/Wii)",
     "author": "Feuerleger",
-    "version": (1, 2, 0),
+    "version": (1, 2, 1, 1),
     "blender": (5, 3, 0),
     "location": "View3D > Sidebar (N) > Dusk2Moon",
     "description": "Importiert direkt .arc-Archive (inkl. Yaz0) und exportiert model.bmd, room.kcl, room.dzr und room.plc",
@@ -20,7 +20,7 @@ import tempfile
 import urllib.parse
 import xml.etree.ElementTree as ET
 from io import BytesIO
-
+import copy
 import bmesh
 import bpy
 from mathutils import Euler, Vector
@@ -1635,8 +1635,83 @@ class D2M_OT_ExportRoom(bpy.types.Operator):
                                     m[tex_key] = [
                                         t.split(":")[0].strip() if isinstance(t, str) else t
                                         for t in m[tex_key]
-                                    ]
+                    
+                    
+                    ]
+                    temp_shader_cleanup = []
+                    # Eigene Blender-Materialien ohne PNG-Textur automatisch mit einem 4x4-Farb-PNG versehen
+                    custom_tex_list = []
+                    if isinstance(mats_data, list):
+                        known_mat_names = {str(m.get("Name", "")) for m in mats_data if isinstance(m, dict)}
 
+                        for o in vis_meshes:
+                            for slot in o.material_slots:
+                                mat = slot.material
+                                if not mat:
+                                    continue
+                                base_m = mat.name.split(".")[0].strip()
+                                target_m = orig_mat_map.get(base_m, base_m)
+                                if target_m in known_mat_names:
+                                    continue
+
+                                rgba = (1.0, 1.0, 1.0, 1.0)
+                                if getattr(mat, "use_nodes", False) and mat.node_tree:
+                                    bsdf = next((n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+                                    if bsdf and "Base Color" in bsdf.inputs:
+                                        rgba = tuple(float(v) for v in bsdf.inputs["Base Color"].default_value)
+                                else:
+                                    rgba = tuple(float(v) for v in mat.diffuse_color)
+
+                                tex_stem = re.sub(r'[^a-zA-Z0-9_]', '_', f"d2m_col_{target_m}")[:28]
+                                png_path = os.path.join(bmd_export_dir, f"{tex_stem}.png")
+
+                                # Altes gleichnamiges Image in Blender entfernen, damit save() sauber neu schreibt
+                                old_im = bpy.data.images.get(tex_stem)
+                                if old_im:
+                                    bpy.data.images.remove(old_im)
+
+                                tmp_img = bpy.data.images.new(name=tex_stem, width=4, height=4, alpha=True)
+                                tmp_img.pixels = list(rgba) * 16
+                                tmp_img.filepath_raw = png_path
+                                tmp_img.file_format = 'PNG'
+                                tmp_img.save()
+                                copied_pngs.append(png_path)
+                                custom_tex_list.append((target_m, tex_stem))
+                                known_mat_names.add(target_m)
+
+                                if not getattr(mat, "use_nodes", False):
+                                    mat.use_nodes = True
+                                nodes = mat.node_tree.nodes
+                                links = mat.node_tree.links
+                                bsdf = next((n for n in nodes if n.type == 'BSDF_PRINCIPLED'), None)
+                                if not bsdf:
+                                    bsdf = nodes.new('ShaderNodeBsdfPrincipled')
+                                tex_node = nodes.new('ShaderNodeTexImage')
+                                tex_node.image = tmp_img
+                                link = links.new(tex_node.outputs['Color'], bsdf.inputs['Base Color'])
+                                temp_shader_cleanup.append((mat, nodes, links, tex_node, link, tmp_img))
+
+                        base_tpl = next(
+                            (m for m in mats_data if isinstance(m, dict) and isinstance(m.get("TextureNames"), list) and len(m["TextureNames"]) == 8),
+                            mats_data[0] if mats_data else None
+                        )
+                        for mat_name, tex_stem in custom_tex_list:
+                            if base_tpl:
+                                new_mat = copy.deepcopy(base_tpl)
+                                new_mat["Name"] = mat_name
+                                new_mat["TextureNames"] = [tex_stem, "", "", "", "", "", "", ""]
+                                # Falls das Vorlagen-Material eine 2. Textur (Slot 1..7) nutzt, TevOrders auf TexMap0/Null begrenzen:
+                                if isinstance(new_mat.get("TevOrders"), list):
+                                    for idx_o, order in enumerate(new_mat["TevOrders"]):
+                                        if isinstance(order, dict) and idx_o > 0:
+                                            order["TexCoord"] = "Null"
+                                            order["TexMap"] = "Null"
+                                mats_data.append(new_mat)
+
+
+
+
+                    # Aktualisierte mats_data inklusive eigener Farbmaterialien speichern
                     clean_mat_json_path = os.path.join(bmd_export_dir, "_temp_materials.json")
                     with open(clean_mat_json_path, "w", encoding="utf-8") as out_jf:
                         json.dump(mats_data, out_jf, indent=2)
@@ -1649,10 +1724,20 @@ class D2M_OT_ExportRoom(bpy.types.Operator):
                         for th in tex_data:
                             if isinstance(th, dict) and "Name" in th and isinstance(th["Name"], str):
                                 th["Name"] = th["Name"].split(":")[0].strip()
+                        base_th = copy.deepcopy(tex_data[0]) if tex_data else None
+                        for _, tex_stem in custom_tex_list:
+                            if base_th:
+                                new_th = copy.deepcopy(base_th)
+                                new_th["Name"] = tex_stem
+                                new_th["Format"] = "RGB565"
+                                new_th["AlphaSetting"] = 0
+                                tex_data.append(new_th)
 
+                   
                     clean_tex_headers_path = os.path.join(bmd_export_dir, "_temp_tex_headers.json")
                     with open(clean_tex_headers_path, "w", encoding="utf-8") as out_tf:
                         json.dump(tex_data, out_tf, indent=2)
+
                 for o in vis_meshes:
                     if o.data and o.data.users > 1:
                         o.data = o.data.copy()
@@ -1747,6 +1832,13 @@ class D2M_OT_ExportRoom(bpy.types.Operator):
                     path_mode='COPY',
                     embed_textures=True
                 )
+                for mat, nodes, links, tex_node, link, tmp_img in temp_shader_cleanup:
+                    try:
+                        links.remove(link)
+                        nodes.remove(tex_node)
+                        bpy.data.images.remove(tmp_img)
+                    except Exception:
+                        pass
 
                 for o, mod in temp_mods:
                     o.modifiers.remove(mod)
