@@ -1038,10 +1038,18 @@ def export_kcl_from_collection(kcl_filepath, orig_kcl_path=None):
     prism_bytes = bytearray(orig_data[real_prism_start:octree_off])
     octree_bytes = bytearray(orig_data[octree_off:])
 
-    default_flag = 0x0000
-    if len(prism_bytes) >= 32:
-        default_flag, = struct.unpack(">H", prism_bytes[30:32])
 
+    default_flag = 0x0001
+
+    # Sicherstellen, dass pos_bytes (12er), nrm_bytes (12er) und prism_bytes (16er) sauber ausgerichtet sind
+    while len(pos_bytes) % 12 != 0:
+        pos_bytes.append(0)
+    while len(nrm_bytes) % 12 != 0:
+        nrm_bytes.append(0)
+    while len(prism_bytes) % 16 != 0:
+        prism_bytes.append(0)
+
+    
     new_prism_indices = []
     depsgraph = bpy.context.evaluated_depsgraph_get()
 
@@ -1052,6 +1060,7 @@ def export_kcl_from_collection(kcl_filepath, orig_kcl_path=None):
         bm.from_mesh(mesh)
         bm.transform(obj.matrix_world)
         bmesh.ops.triangulate(bm, faces=bm.faces[:])
+        bm.normal_update()
 
         for face in bm.faces:
             if len(face.verts) != 3:
@@ -1061,29 +1070,29 @@ def export_kcl_from_collection(kcl_filepath, orig_kcl_path=None):
             v1 = Vector((v1_b.x, v1_b.z, -v1_b.y))
             v2 = Vector((v2_b.x, v2_b.z, -v2_b.y))
 
-            bfn = (obj.matrix_world.to_3x3() @ face.normal).normalized()
-            fn = Vector((bfn.x, bfn.z, -bfn.y))
+            fn = (v1 - v0).cross(v2 - v0)
             if fn.length < 1e-6:
                 continue
             fn.normalize()
 
-            if (v1 - v0).cross(v2 - v0).dot(fn) < 0:
-                v1, v2 = v2, v1
-
+            # JSystem / Twilight Princess KCL Formel:
+            # na: senkrecht auf (v1 - v0) und fn, zeigt weg von v2 (na.dot(v2 - v0) < 0)
             na = (v1 - v0).cross(fn)
             if na.length < 1e-6:
                 continue
             na.normalize()
-            if fn.cross(na).dot(v1 - v0) < 0:
+            if na.dot(v2 - v0) > 0:
                 na = -na
 
-            nb = (v2 - v0).cross(fn)
+            # nb: senkrecht auf (v2 - v0) und fn, zeigt weg von v1 (nb.dot(v1 - v0) < 0)
+            nb = fn.cross(v2 - v0)
             if nb.length < 1e-6:
                 continue
             nb.normalize()
-            if fn.cross(nb).dot(v2 - v0) < 0:
+            if nb.dot(v1 - v0) > 0:
                 nb = -nb
 
+            # nc: senkrecht auf (v2 - v1) und fn, zeigt von v0 in Richtung der Kante v1-v2 (nc.dot(v1 - v0) > 0)
             nc = (v2 - v1).cross(fn)
             if nc.length < 1e-6:
                 continue
@@ -1091,9 +1100,11 @@ def export_kcl_from_collection(kcl_filepath, orig_kcl_path=None):
             if nc.dot(v1 - v0) < 0:
                 nc = -nc
 
+            # Höhe des Dreiecks von v0 bis zur gegenüberliegenden Kante (v1 - v2) entlang nc
             length = (v1 - v0).dot(nc)
             if length <= 1e-4:
                 continue
+
 
             p_idx = len(pos_bytes) // 12
             pos_bytes += struct.pack(">fff", v0.x, v0.y, v0.z)
@@ -1111,67 +1122,90 @@ def export_kcl_from_collection(kcl_filepath, orig_kcl_path=None):
         bm.free()
         eval_obj.to_mesh_clear()
 
-    if not new_prism_indices:
-        shutil.copy2(orig_kcl_path, kcl_filepath)
-        return True
+    if new_prism_indices and len(octree_bytes) >= 4:
+        cube_min_x, cube_min_y, cube_min_z = 1e9, 1e9, 1e9
+        cube_max_x, cube_max_y, cube_max_z = -1e9, -1e9, -1e9
+        for obj in new_kcl_objs:
+            for corner in obj.bound_box:
+                wc = obj.matrix_world @ Vector(corner)
+                gx, gy, gz = wc.x, wc.z, -wc.y
+                cube_min_x = min(cube_min_x, gx)
+                cube_min_y = min(cube_min_y, gy)
+                cube_min_z = min(cube_min_z, gz)
+                cube_max_x = max(cube_max_x, gx)
+                cube_max_y = max(cube_max_y, gy)
+                cube_max_z = max(cube_max_z, gz)
+        pad = 80.0
+        cube_min_x -= pad; cube_min_y -= pad; cube_min_z -= pad
+        cube_max_x += pad; cube_max_y += pad; cube_max_z += pad
 
-    nx_root = max(1, (((~x_mask) & 0xFFFFFFFF) + 1) >> x_shift)
-    ny_root = max(1, (((~y_mask) & 0xFFFFFFFF) + 1) >> y_shift)
-    nz_root = max(1, (((~z_mask) & 0xFFFFFFFF) + 1) >> z_shift)
-    root_node_count = nx_root * ny_root * nz_root
+        # In Twilight Princess KCL sind Leaf-Offsets direkte Offsets ab octree_off (0)
+        first_leaf_off = len(octree_bytes)
+        for off in range(0, len(octree_bytes) - 3, 4):
+            if off >= first_leaf_off:
+                break
+            val, = struct.unpack(">I", octree_bytes[off : off + 4])
+            if val != 0 and (val & 0x80000000) != 0:
+                target = val & 0x7FFFFFFF
+                if off + 4 <= target < first_leaf_off and (target % 2 == 0):
+                    first_leaf_off = target
 
-    leaf_targets = set()
-    leaf_refs = []
-    visited_blocks = set()
+        if first_leaf_off < len(octree_bytes):
+            octree_mut = bytearray(octree_bytes)
+            new_extra_bytes = b"".join(struct.pack(">H", idx) for idx in new_prism_indices)
+            appended_map = {}
 
-    def walk_octree(block_start, child_count=8):
-        if (block_start, child_count) in visited_blocks or block_start + (child_count * 4) > len(octree_bytes):
-            return
-        visited_blocks.add((block_start, child_count))
-        for i in range(child_count):
-            node_off = block_start + i * 4
-            val, = struct.unpack(">I", octree_bytes[node_off:node_off + 4])
-            if val & 0x80000000:
-                target = block_start + (val & 0x7FFFFFFF) + 2
-                if 0 <= target < len(octree_bytes):
-                    leaf_targets.add(target)
-                    leaf_refs.append((node_off, block_start, target))
-            elif val != 0:
-                walk_octree(block_start + val, 8)
+            pos = first_leaf_off
+            while pos + 2 <= len(octree_bytes):
+                start_abs = pos
+                tri_list = bytearray()
+                near_cube = False
+                while pos + 2 <= len(octree_bytes):
+                    p_val, = struct.unpack(">H", octree_bytes[pos : pos + 2])
+                    pos += 2
+                    if p_val == 0x0000 or p_val == 0xFFFF:
+                        break
+                    tri_list += struct.pack(">H", p_val)
+                    if not near_cube and p_val >= 1:
+                        p_off = (p_val - 1) * 16
+                        if p_off + 6 <= len(prism_bytes):
+                            v_idx, = struct.unpack(">H", prism_bytes[p_off + 4 : p_off + 6])
+                            if (v_idx + 1) * 12 <= len(pos_bytes):
+                                vx, vy, vz = struct.unpack(">fff", pos_bytes[v_idx * 12 : (v_idx + 1) * 12])
+                                if (cube_min_x <= vx <= cube_max_x and
+                                    cube_min_y <= vy <= cube_max_y and
+                                    cube_min_z <= vz <= cube_max_z):
+                                    near_cube = True
 
-    walk_octree(0, root_node_count)
+                if near_cube and len(tri_list) > 0:
+                    # Gültiges Boden-Flag vom ersten Dreieck unter dem Würfel übernehmen!
+                    first_orig_tri, = struct.unpack(">H", tri_list[0:2])
+                    if first_orig_tri >= 1 and first_orig_tri * 16 <= len(prism_bytes):
+                        valid_floor_flag = prism_bytes[(first_orig_tri - 1) * 16 + 14 : (first_orig_tri - 1) * 16 + 16]
+                        for new_p in new_prism_indices:
+                            p_pos = (new_p - 1) * 16 + 14
+                            if p_pos + 2 <= len(prism_bytes):
+                                prism_bytes[p_pos : p_pos + 2] = valid_floor_flag
 
-    if leaf_targets:
-        first_leaf = min(leaf_targets)
-        node_table = bytearray(octree_bytes[:first_leaf])
-        old_lists = octree_bytes[first_leaf:]
-        new_lists = bytearray()
-        new_extra_bytes = b"".join(struct.pack(">H", idx) for idx in new_prism_indices)
+                    new_abs_off = len(octree_mut)
+                    appended_map[start_abs] = new_abs_off
+                    octree_mut += tri_list + new_extra_bytes + b"\x00\x00"
 
-        old_to_new_off = {}
-        cursor = 0
-        while cursor + 1 < len(old_lists):
-            new_lists += new_extra_bytes
-            while cursor + 1 < len(old_lists):
-                old_abs = first_leaf + cursor
-                new_abs = first_leaf + len(new_lists)
-                old_to_new_off[old_abs] = new_abs
 
-                entry, = struct.unpack(">H", old_lists[cursor:cursor + 2])
-                cursor += 2
-                new_lists += struct.pack(">H", entry)
-                if entry == 0xFFFF:
-                    break
+            updated_nodes = 0
+            for off in range(0, first_leaf_off - 3, 4):
+                val, = struct.unpack(">I", octree_mut[off : off + 4])
+                if val != 0 and (val & 0x80000000) != 0:
+                    old_target = val & 0x7FFFFFFF
+                    if old_target in appended_map:
+                        new_target = appended_map[old_target]
+                        struct.pack_into(">I", octree_mut, off, 0x80000000 | new_target)
+                        updated_nodes += 1
 
-        updated_nodes = 0
-        for node_off, block_start, old_target in leaf_refs:
-            if old_target in old_to_new_off and node_off + 4 <= len(node_table):
-                new_rel = (old_to_new_off[old_target] - block_start) - 2
-                struct.pack_into(">I", node_table, node_off, 0x80000000 | new_rel)
-                updated_nodes += 1
+            print(f"[D2M] {len(new_prism_indices)} neue Kollisions-Dreiecke in {updated_nodes} lokale Octree-Blätter angehängt (TP-Direkt-Offset)!", flush=True)
+            octree_bytes = octree_mut
 
-        print(f"[D2M] {len(new_prism_indices)} neue Kollisions-Dreiecke in {updated_nodes} Octree-Blätter eingehängt!")
-        octree_bytes = node_table + new_lists
+
 
     new_pos_off = 0x38
     new_nrm_off = new_pos_off + len(pos_bytes)
@@ -1195,6 +1229,7 @@ def export_kcl_from_collection(kcl_filepath, orig_kcl_path=None):
         kf.write(octree_bytes)
 
     return True
+
 
 def _mark_scls_modified(self, context):
     self["modified"] = True
