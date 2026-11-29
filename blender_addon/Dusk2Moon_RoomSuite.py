@@ -1005,6 +1005,57 @@ def export_dzr(dzr_path):
     with open(dzr_path, "wb") as f:
         f.write(header + toc + body)
 
+def append_solid_plc_entry(orig_plc_path, out_plc_path, surface_type="WOOD"):
+    if not orig_plc_path or not os.path.exists(orig_plc_path):
+        return 0x0002
+    with open(orig_plc_path, "rb") as f:
+        plc_data = bytearray(f.read())
+    if len(plc_data) < 0x18:
+        os.makedirs(os.path.dirname(out_plc_path), exist_ok=True)
+        shutil.copy2(orig_plc_path, out_plc_path)
+        return 0x0002
+
+    header_size = 0x10 if len(plc_data) >= 0x24 and (len(plc_data) - 0x10) % 20 == 0 else 0x08
+    # TP PLC Header: Magic "PLC " (4B), EntrySize (2B = 0x0014), Count (2B) -> insgesamt 8 Bytes Header!
+    entry_size, orig_count = struct.unpack(">HH", plc_data[4:8])
+    if entry_size != 20 or 8 + orig_count * 20 > len(plc_data):
+        header_size = 0x10
+        entry_size = 20
+        orig_count = (len(plc_data) - header_size) // entry_size
+    else:
+        header_size = 8
+
+    # Sauberen Nicht-Exit-Eintrag (Exit-Byte 0xFF) als Basis kopieren
+    base_entry = bytearray(plc_data[header_size : header_size + entry_size])
+    for i in range(orig_count):
+        off = header_size + i * entry_size
+        ent = plc_data[off : off + entry_size]
+        if ent[2] == 0xFF or ent[6] == 0xFF:
+            base_entry = bytearray(ent)
+            break
+
+    surf_map = {"DEFAULT": 0, "WOOD": 1, "STONE": 2, "METAL": 3, "ICE": 4}
+    if surface_type in surf_map:
+        base_entry[0] = surf_map[surface_type]
+
+    new_idx = orig_count
+    # Direkt hinter dem letzten echten Eintrag einfügen (vor eventuellem Alignment-Padding)
+    insert_pos = header_size + orig_count * entry_size
+    plc_data = plc_data[:insert_pos] + base_entry
+
+    if header_size == 8:
+        struct.pack_into(">H", plc_data, 6, orig_count + 1)
+    else:
+        struct.pack_into(">I", plc_data, 0x08, orig_count + 1)
+
+
+    os.makedirs(os.path.dirname(out_plc_path), exist_ok=True)
+    with open(out_plc_path, "wb") as f:
+        f.write(plc_data)
+
+    print(f"[D2M PLC] Neuer Solid-Eintrag #{new_idx} ({surface_type}) in room.plc geschrieben!", flush=True)
+    return new_idx
+
 def export_kcl_from_collection(kcl_filepath, orig_kcl_path=None):
     col_kcl = bpy.data.collections.get("Collision_Mesh")
     if not col_kcl:
@@ -1038,10 +1089,6 @@ def export_kcl_from_collection(kcl_filepath, orig_kcl_path=None):
     prism_bytes = bytearray(orig_data[real_prism_start:octree_off])
     octree_bytes = bytearray(orig_data[octree_off:])
 
-
-    default_flag = 0x0001
-
-    # Sicherstellen, dass pos_bytes (12er), nrm_bytes (12er) und prism_bytes (16er) sauber ausgerichtet sind
     while len(pos_bytes) % 12 != 0:
         pos_bytes.append(0)
     while len(nrm_bytes) % 12 != 0:
@@ -1049,15 +1096,15 @@ def export_kcl_from_collection(kcl_filepath, orig_kcl_path=None):
     while len(prism_bytes) % 16 != 0:
         prism_bytes.append(0)
 
-    
+    default_flag = 0x0002
     new_prism_indices = []
     depsgraph = bpy.context.evaluated_depsgraph_get()
 
     for obj in new_kcl_objs:
-        eval_obj = obj.evaluated_get(depsgraph)
-        mesh = eval_obj.to_mesh()
+        if not obj.data or len(obj.data.polygons) == 0:
+            continue
         bm = bmesh.new()
-        bm.from_mesh(mesh)
+        bm.from_mesh(obj.data)
         bm.transform(obj.matrix_world)
         bmesh.ops.triangulate(bm, faces=bm.faces[:])
         bm.normal_update()
@@ -1075,8 +1122,6 @@ def export_kcl_from_collection(kcl_filepath, orig_kcl_path=None):
                 continue
             fn.normalize()
 
-            # JSystem / Twilight Princess KCL Formel:
-            # na: senkrecht auf (v1 - v0) und fn, zeigt weg von v2 (na.dot(v2 - v0) < 0)
             na = (v1 - v0).cross(fn)
             if na.length < 1e-6:
                 continue
@@ -1084,7 +1129,6 @@ def export_kcl_from_collection(kcl_filepath, orig_kcl_path=None):
             if na.dot(v2 - v0) > 0:
                 na = -na
 
-            # nb: senkrecht auf (v2 - v0) und fn, zeigt weg von v1 (nb.dot(v1 - v0) < 0)
             nb = fn.cross(v2 - v0)
             if nb.length < 1e-6:
                 continue
@@ -1092,7 +1136,6 @@ def export_kcl_from_collection(kcl_filepath, orig_kcl_path=None):
             if nb.dot(v1 - v0) > 0:
                 nb = -nb
 
-            # nc: senkrecht auf (v2 - v1) und fn, zeigt von v0 in Richtung der Kante v1-v2 (nc.dot(v1 - v0) > 0)
             nc = (v2 - v1).cross(fn)
             if nc.length < 1e-6:
                 continue
@@ -1100,11 +1143,9 @@ def export_kcl_from_collection(kcl_filepath, orig_kcl_path=None):
             if nc.dot(v1 - v0) < 0:
                 nc = -nc
 
-            # Höhe des Dreiecks von v0 bis zur gegenüberliegenden Kante (v1 - v2) entlang nc
             length = (v1 - v0).dot(nc)
             if length <= 1e-4:
                 continue
-
 
             p_idx = len(pos_bytes) // 12
             pos_bytes += struct.pack(">fff", v0.x, v0.y, v0.z)
@@ -1120,91 +1161,88 @@ def export_kcl_from_collection(kcl_filepath, orig_kcl_path=None):
             new_prism_indices.append(new_p_idx)
 
         bm.free()
-        eval_obj.to_mesh_clear()
 
     if new_prism_indices and len(octree_bytes) >= 4:
-        cube_min_x, cube_min_y, cube_min_z = 1e9, 1e9, 1e9
-        cube_max_x, cube_max_y, cube_max_z = -1e9, -1e9, -1e9
+        # 8 Ecken + Zentrum der neuen Kollisions-Meshes im GameCube-KCL-Raum sammeln
+        sample_pts = []
         for obj in new_kcl_objs:
-            for corner in obj.bound_box:
-                wc = obj.matrix_world @ Vector(corner)
-                gx, gy, gz = wc.x, wc.z, -wc.y
-                cube_min_x = min(cube_min_x, gx)
-                cube_min_y = min(cube_min_y, gy)
-                cube_min_z = min(cube_min_z, gz)
-                cube_max_x = max(cube_max_x, gx)
-                cube_max_y = max(cube_max_y, gy)
-                cube_max_z = max(cube_max_z, gz)
-        pad = 80.0
-        cube_min_x -= pad; cube_min_y -= pad; cube_min_z -= pad
-        cube_max_x += pad; cube_max_y += pad; cube_max_z += pad
+            corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+            gc_corners = [Vector((p.x, p.z, -p.y)) for p in corners]
+            center = sum(gc_corners, Vector((0, 0, 0))) / len(gc_corners)
+            sample_pts.extend(gc_corners)
+            sample_pts.append(center)
 
-        # In Twilight Princess KCL sind Leaf-Offsets direkte Offsets ab octree_off (0)
-        first_leaf_off = len(octree_bytes)
-        for off in range(0, len(octree_bytes) - 3, 4):
-            if off >= first_leaf_off:
-                break
-            val, = struct.unpack(">I", octree_bytes[off : off + 4])
-            if val != 0 and (val & 0x80000000) != 0:
-                target = val & 0x7FFFFFFF
-                if off + 4 <= target < first_leaf_off and (target % 2 == 0):
-                    first_leaf_off = target
+        # Exakte zelda/tp dBgS_Octree Traversierung (ohne fehlerhaften x_mask-Abbruch!)
+        cell_size = float(1 << x_shift)
+        nx = max(1, (((~x_mask) & 0xFFFFFFFF) + 1) >> x_shift)
+        ny = max(1, (((~y_mask) & 0xFFFFFFFF) + 1) >> x_shift)
+        nz = max(1, (((~z_mask) & 0xFFFFFFFF) + 1) >> x_shift)
+        root_count = nx * ny * nz
 
-        if first_leaf_off < len(octree_bytes):
-            octree_mut = bytearray(octree_bytes)
-            new_extra_bytes = b"".join(struct.pack(">H", idx) for idx in new_prism_indices)
-            appended_map = {}
+        target_ptr_offsets = set()
+        for pt in sample_pts:
+            ix = max(0, min(nx - 1, int((pt.x - min_x) // cell_size)))
+            iy = max(0, min(ny - 1, int((pt.y - min_y) // cell_size)))
+            iz = max(0, min(nz - 1, int((pt.z - min_z) // cell_size)))
+            root_idx = (iz * ny + iy) * nx + ix
 
-            pos = first_leaf_off
-            while pos + 2 <= len(octree_bytes):
-                start_abs = pos
+            if root_idx >= root_count:
+                continue
+
+            ptr_off = root_idx * 4
+            cur_shift = x_shift
+            dx = int(pt.x - min_x)
+            dy = int(pt.y - min_y)
+            dz = int(pt.z - min_z)
+
+            for _ in range(16):
+                if ptr_off + 4 > len(octree_bytes):
+                    break
+                val, = struct.unpack(">I", octree_bytes[ptr_off : ptr_off + 4])
+                if val == 0:
+                    break
+                if (val & 0x80000000) != 0:
+                    target_ptr_offsets.add(ptr_off)
+                    break
+                cur_shift -= 1
+                if cur_shift < 0:
+                    break
+                sub_idx = ((dx >> cur_shift) & 1) | (((dy >> cur_shift) & 1) << 1) | (((dz >> cur_shift) & 1) << 2)
+                block_base = 0 if ptr_off < root_count * 4 else (ptr_off & ~0x1F)
+                ptr_off = block_base + (val & 0x7FFFFFFF) + sub_idx * 4
+
+
+        octree_mut = bytearray(octree_bytes)
+        new_extra = b"".join(struct.pack(">H", idx) for idx in new_prism_indices)
+        leaf_cache = {}
+        updated = 0
+
+        for ptr_off in sorted(target_ptr_offsets):
+            block_base = 0 if ptr_off < root_count * 4 else (ptr_off & ~0x1F)
+            val, = struct.unpack(">I", octree_mut[ptr_off : ptr_off + 4])
+            old_leaf_off = block_base + (val & 0x7FFFFFFF)
+            if old_leaf_off not in leaf_cache:
                 tri_list = bytearray()
-                near_cube = False
-                while pos + 2 <= len(octree_bytes):
-                    p_val, = struct.unpack(">H", octree_bytes[pos : pos + 2])
-                    pos += 2
-                    if p_val == 0x0000 or p_val == 0xFFFF:
+                p = old_leaf_off
+                while p + 2 <= len(octree_bytes):
+                    t_id, = struct.unpack(">H", octree_bytes[p : p + 2])
+                    p += 2
+                    if t_id == 0x0000:
                         break
-                    tri_list += struct.pack(">H", p_val)
-                    if not near_cube and p_val >= 1:
-                        p_off = (p_val - 1) * 16
-                        if p_off + 6 <= len(prism_bytes):
-                            v_idx, = struct.unpack(">H", prism_bytes[p_off + 4 : p_off + 6])
-                            if (v_idx + 1) * 12 <= len(pos_bytes):
-                                vx, vy, vz = struct.unpack(">fff", pos_bytes[v_idx * 12 : (v_idx + 1) * 12])
-                                if (cube_min_x <= vx <= cube_max_x and
-                                    cube_min_y <= vy <= cube_max_y and
-                                    cube_min_z <= vz <= cube_max_z):
-                                    near_cube = True
+                    tri_list += struct.pack(">H", t_id)
+                new_leaf_off = len(octree_mut)
+                octree_mut += tri_list + new_extra + b"\x00\x00"
+                leaf_cache[old_leaf_off] = new_leaf_off
 
-                if near_cube and len(tri_list) > 0:
-                    # Gültiges Boden-Flag vom ersten Dreieck unter dem Würfel übernehmen!
-                    first_orig_tri, = struct.unpack(">H", tri_list[0:2])
-                    if first_orig_tri >= 1 and first_orig_tri * 16 <= len(prism_bytes):
-                        valid_floor_flag = prism_bytes[(first_orig_tri - 1) * 16 + 14 : (first_orig_tri - 1) * 16 + 16]
-                        for new_p in new_prism_indices:
-                            p_pos = (new_p - 1) * 16 + 14
-                            if p_pos + 2 <= len(prism_bytes):
-                                prism_bytes[p_pos : p_pos + 2] = valid_floor_flag
+            new_rel = leaf_cache[old_leaf_off] - block_base
+            struct.pack_into(">I", octree_mut, ptr_off, 0x80000000 | new_rel)
+            updated += 1
 
-                    new_abs_off = len(octree_mut)
-                    appended_map[start_abs] = new_abs_off
-                    octree_mut += tri_list + new_extra_bytes + b"\x00\x00"
+        print(f"[D2M KCL] {len(new_prism_indices)} Dreiecke sauber in {updated} exakte TP-Octree-Zellen eingehängt!", flush=True)
+        octree_bytes = octree_mut
 
-
-            updated_nodes = 0
-            for off in range(0, first_leaf_off - 3, 4):
-                val, = struct.unpack(">I", octree_mut[off : off + 4])
-                if val != 0 and (val & 0x80000000) != 0:
-                    old_target = val & 0x7FFFFFFF
-                    if old_target in appended_map:
-                        new_target = appended_map[old_target]
-                        struct.pack_into(">I", octree_mut, off, 0x80000000 | new_target)
-                        updated_nodes += 1
-
-            print(f"[D2M] {len(new_prism_indices)} neue Kollisions-Dreiecke in {updated_nodes} lokale Octree-Blätter angehängt (TP-Direkt-Offset)!", flush=True)
-            octree_bytes = octree_mut
-
+    while len(octree_bytes) % 32 != 0:
+        octree_bytes.append(0)
 
 
     new_pos_off = 0x38
@@ -1907,19 +1945,21 @@ class D2M_OT_ExportRoom(bpy.types.Operator):
             shutil.copy2(orig_bmd, bmd_out)
         orig_kcl = find_file_recursive(extract_dir, "room.kcl")
         kcl_out = os.path.join(out_dir, "kcl", "room.kcl")
+        os.makedirs(os.path.dirname(kcl_out), exist_ok=True)
         if not export_kcl_from_collection(kcl_out, orig_kcl):
+            print("[D2M KCL WARN] Fallback: Original-KCL kopiert!", flush=True)
             if orig_kcl and os.path.exists(orig_kcl):
                 shutil.copy2(orig_kcl, kcl_out)
 
-        export_dzr(os.path.join(out_dir, "dzr", "room.dzr"))
+
 
         plc_out = os.path.join(out_dir, "plc", "room.plc")
         orig_plc = find_file_recursive(extract_dir, "room.plc")
         if orig_plc and os.path.exists(orig_plc):
             shutil.copy2(orig_plc, plc_out)
-        else:
-            with open(plc_out, "wb") as f:
-                f.write(b"\x00" * 32)
+
+
+        export_dzr(os.path.join(out_dir, "dzr", "room.dzr"))
 
         orig_evt_dir = os.path.normpath(os.path.join(os.path.dirname(orig_bmd), "..", "evt")) if orig_bmd else os.path.join(extract_dir, "evt")
         dst_evt_dir = os.path.join(out_dir, "evt")
